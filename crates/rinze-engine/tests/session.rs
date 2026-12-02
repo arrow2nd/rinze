@@ -1848,3 +1848,28 @@ fn 予測候補を_enter_や次の文字で確定すると確定通知が届く(
     ed.type_keys("Hi<Tab>ha");
     assert_eq!(ed.buffer, "浩浩は");
 }
+
+#[test]
+fn choose_で見出し入力中の予測候補を確定できる() {
+    let mut table = Table::new(&[("ひ", &["日"])]);
+    table
+        .predictions
+        .insert("ひ".into(), vec![("ひろし".into(), "浩".into())]);
+    let mut ed = Editor::new(table);
+
+    ed.type_keys("Hi");
+    let res = ed
+        .session
+        .choose(ed.last.version, "浩", "佐藤", &mut ed.table);
+    assert!(res.handled);
+    assert_eq!(res.commit, "浩");
+    assert_eq!(res.preedit, "");
+    assert_eq!(
+        ed.table.committed.last(),
+        Some(&("ひろし".into(), "浩".into(), Pick::Other))
+    );
+    assert_eq!(
+        ed.table.committed_contexts.last().map(String::as_str),
+        Some("佐藤")
+    );
+}

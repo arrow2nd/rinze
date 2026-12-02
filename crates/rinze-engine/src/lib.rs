@@ -829,11 +829,28 @@ impl KanaInput {
         };
         let left_context = step.left_context_with_commit();
         let words = step.converter.candidates(&midashi.query(&left_context));
-        let Some(index) = words.iter().position(|w| w == word) else {
+        if let Some(index) = words.iter().position(|w| w == word) {
+            let pick = if index == 0 { Pick::First } else { Pick::Other };
+            step.commit_candidate(&midashi.query(&left_context), word, pick, self.script);
+            self.phase = Phase::default();
+            return true;
+        }
+        let Phase::Midashi { pred, .. } = &self.phase else {
             return false;
         };
-        let pick = if index == 0 { Pick::First } else { Pick::Other };
-        step.commit_candidate(&midashi.query(&left_context), word, pick, self.script);
+        let Some((pred_reading, _)) = pred.items.iter().find(|(_, w)| w == word) else {
+            return false;
+        };
+        let pred_midashi = Midashi::Kana {
+            reading: pred_reading.clone(),
+            okuri: None,
+        };
+        step.commit_candidate(
+            &pred_midashi.query(&left_context),
+            word,
+            Pick::Other,
+            self.script,
+        );
         self.phase = Phase::default();
         true
     }

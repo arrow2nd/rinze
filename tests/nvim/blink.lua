@@ -226,6 +226,24 @@ check(
 )
 local asita = snaps[1].menu[1]
 
+local function rinze_float_open()
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    local cfg = vim.api.nvim_win_get_config(win)
+    if cfg.relative ~= '' then
+      local ft = vim.bo[vim.api.nvim_win_get_buf(win)].filetype
+      if ft == '' then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+text, snaps = type_into('', 'Asi' .. wait_menu .. snap .. '<C-y>' .. settle)
+check('前方一致の予測候補が blink のメニューの先頭に入る', snaps[1].menu[1], menu[2])
+check('blink 有効時は予測用の独自フロートを出さない', rinze_float_open(), false)
+check('blink のメニューから予測候補を確定できる', text, menu[2])
+
 local function menu_of(keys)
   local _, s = type_into('', keys .. wait_menu .. snap)
   return s[1].menu or {}

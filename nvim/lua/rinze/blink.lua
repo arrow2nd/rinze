@@ -158,7 +158,13 @@ function M.update(res, left_after_commit)
     end
     return
   end
-  midashi = { reading = reading, left = left_after_commit, version = res.version }
+  local predictions = res.predictions ~= vim.NIL and res.predictions or nil
+  midashi = {
+    reading = reading,
+    left = left_after_commit,
+    version = res.version,
+    predictions = predictions,
+  }
   align_menu_to_cursor(true)
   cmp.show({ providers = { SOURCE_ID } })
 end
@@ -231,6 +237,27 @@ local function make_item(entry, index, total, ctx, version)
   return item
 end
 
+local function merge_entries(asked, words)
+  local merged = {}
+  local seen = {}
+  local pred_items = asked.predictions and asked.predictions.items or {}
+  for _, item in ipairs(pred_items) do
+    local word, reading, note = item[1], item[2], item[3]
+    if reading ~= asked.reading and not seen[word] then
+      seen[word] = true
+      table.insert(merged, { word, note })
+    end
+  end
+  for _, entry in ipairs(words or {}) do
+    local word = parse_entry(entry)
+    if not seen[word] then
+      seen[word] = true
+      table.insert(merged, entry)
+    end
+  end
+  return merged
+end
+
 function source:get_completions(ctx, callback)
   local asked = midashi
   if not asked then
@@ -243,7 +270,7 @@ function source:get_completions(ctx, callback)
       return
     end
     local items = {}
-    local list = words or {}
+    local list = merge_entries(asked, words)
     for i, entry in ipairs(list) do
       items[i] = make_item(entry, i, #list, ctx, asked.version)
     end

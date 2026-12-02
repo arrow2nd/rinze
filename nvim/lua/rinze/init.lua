@@ -382,7 +382,8 @@ local function sync(session) -- luacheck: ignore 561
     local held = session.held
     local find = keymap_lookup(mode)
     for _, key in ipairs(session.keys) do
-      local wanted = key.name == KAKUTEI or not session.passthrough
+      local delegated_to_blink = session.blink and (key.name == 'tab' or key.name == 'shift-tab')
+      local wanted = key.name == KAKUTEI or (not session.passthrough and not delegated_to_blink)
       if wanted and not held.keys[key.index] then
         held.keys[key.index] = take(session.surface, buf, key, find)
       elseif not wanted and held.keys[key.index] then
@@ -406,7 +407,8 @@ end
 local function show(session, res, left_after_commit)
   session.preedit = res.preedit
   session.surface.show_preedit(session, res.preedit)
-  show_float(session, res.minibuffer, res.candidates, res.predictions, res.annotation)
+  local predictions = not session.blink and res.predictions or nil
+  show_float(session, res.minibuffer, res.candidates, predictions, res.annotation)
   session.surface.redraw()
   follow_mode(session, res)
   if session.blink then
