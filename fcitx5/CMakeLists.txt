@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-set(RINZE_VERSION "0.1.0" CACHE STRING "rinze の版")
+set(RINZE_VERSION "0.2.0" CACHE STRING "rinze の版")
 project(fcitx5-rinze VERSION ${RINZE_VERSION} LANGUAGES C CXX)
 
 find_package(ECM REQUIRED)

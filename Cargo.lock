@@ -424,7 +424,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rinze-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cbindgen",
  "rinze-socket",
@@ -433,18 +433,18 @@ dependencies = [
 
 [[package]]
 name = "rinze-dict"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
 ]
 
 [[package]]
 name = "rinze-engine"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rinze-socket"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -453,14 +453,14 @@ dependencies = [
 
 [[package]]
 name = "rinze-zenz"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "llama-cpp-2",
 ]
 
 [[package]]
 name = "rinzed"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rinze-dict",
