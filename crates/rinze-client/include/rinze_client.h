@@ -134,6 +134,21 @@ size_t rinze_response_page(const RinzeResponse *response);
 
 size_t rinze_response_pages(const RinzeResponse *response);
 
+// 予測候補を表示していなければ 0。
+size_t rinze_response_prediction_count(const RinzeResponse *response);
+
+// 予測候補の表記。範囲の外なら空文字列。
+const char *rinze_response_prediction_word(const RinzeResponse *response, size_t index);
+
+// 予測候補の読み (ひらがな)。範囲の外なら空文字列。
+const char *rinze_response_prediction_reading(const RinzeResponse *response, size_t index);
+
+// 予測候補の辞書注釈。無いか範囲の外なら空文字列。
+const char *rinze_response_prediction_annotation(const RinzeResponse *response, size_t index);
+
+// 選択中の予測候補の位置 (0 から)。未選択または予測候補が無ければ -1。
+int32_t rinze_response_prediction_selected(const RinzeResponse *response);
+
 // 辞書登録の入力欄か、辞書から消すかの問いがあれば true を返し、`prompt` `text` `preedit` を入れる。この順に並べて表示する。
 bool rinze_response_minibuffer(const RinzeResponse *response,
                                const char **prompt,

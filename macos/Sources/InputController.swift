@@ -249,9 +249,24 @@ final class RinzeInputController: IMKInputController {
                         "[\(rinze_response_page(shown) + 1)/\(rinze_response_pages(shown))]",
                         secondary: true))
             } else {
-                let note = String(cString: rinze_response_annotation(shown))
-                if !note.isEmpty {
-                    lines.append(PanelLine(note, secondary: true))
+                let predCount = rinze_response_prediction_count(shown)
+                if predCount > 0 {
+                    let selected = Int(rinze_response_prediction_selected(shown))
+                    for index in 0..<predCount {
+                        let word = String(cString: rinze_response_prediction_word(shown, index))
+                        let note = String(
+                            cString: rinze_response_prediction_annotation(shown, index))
+                        lines.append(
+                            PanelLine(
+                                word,
+                                note: note.isEmpty ? nil : note,
+                                selected: index == selected))
+                    }
+                } else {
+                    let note = String(cString: rinze_response_annotation(shown))
+                    if !note.isEmpty {
+                        lines.append(PanelLine(note, secondary: true))
+                    }
                 }
             }
         }

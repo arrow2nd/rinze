@@ -79,6 +79,7 @@ pub struct RinzeResponse {
     preedit: CString,
     annotation: CString,
     candidates: Vec<(CString, CString, CString)>,
+    predictions: Vec<(CString, CString, CString)>,
     minibuffer: Option<[CString; 3]>,
 }
 
@@ -132,6 +133,18 @@ impl From<Response> for RinzeResponse {
                     (
                         c(&item.label.to_string()),
                         c(&item.word),
+                        c(item.annotation.as_deref().unwrap_or("")),
+                    )
+                })
+                .collect(),
+            predictions: response
+                .predictions
+                .iter()
+                .flat_map(|preds| &preds.items)
+                .map(|item| {
+                    (
+                        c(&item.word),
+                        c(&item.reading),
                         c(item.annotation.as_deref().unwrap_or("")),
                     )
                 })
@@ -476,6 +489,64 @@ pub unsafe extern "C" fn rinze_response_page(response: *const RinzeResponse) -> 
 pub unsafe extern "C" fn rinze_response_pages(response: *const RinzeResponse) -> usize {
     read(response, 0, |r| {
         r.response.candidates.as_ref().map_or(0, |c| c.pages)
+    })
+}
+
+/// 予測候補を表示していなければ 0。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rinze_response_prediction_count(response: *const RinzeResponse) -> usize {
+    read(response, 0, |r| r.predictions.len())
+}
+
+/// 予測候補の表記。範囲の外なら空文字列。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rinze_response_prediction_word(
+    response: *const RinzeResponse,
+    index: usize,
+) -> *const c_char {
+    read(response, EMPTY.as_ptr(), |r| {
+        r.predictions
+            .get(index)
+            .map_or(EMPTY.as_ptr(), |(word, _, _)| word.as_ptr())
+    })
+}
+
+/// 予測候補の読み (ひらがな)。範囲の外なら空文字列。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rinze_response_prediction_reading(
+    response: *const RinzeResponse,
+    index: usize,
+) -> *const c_char {
+    read(response, EMPTY.as_ptr(), |r| {
+        r.predictions
+            .get(index)
+            .map_or(EMPTY.as_ptr(), |(_, reading, _)| reading.as_ptr())
+    })
+}
+
+/// 予測候補の辞書注釈。無いか範囲の外なら空文字列。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rinze_response_prediction_annotation(
+    response: *const RinzeResponse,
+    index: usize,
+) -> *const c_char {
+    read(response, EMPTY.as_ptr(), |r| {
+        r.predictions
+            .get(index)
+            .map_or(EMPTY.as_ptr(), |(_, _, note)| note.as_ptr())
+    })
+}
+
+/// 選択中の予測候補の位置 (0 から)。未選択または予測候補が無ければ -1。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rinze_response_prediction_selected(response: *const RinzeResponse) -> i32 {
+    read(response, -1, |r| {
+        r.response
+            .predictions
+            .as_ref()
+            .and_then(|p| p.selected)
+            .and_then(|i| i32::try_from(i).ok())
+            .unwrap_or(-1)
     })
 }
 

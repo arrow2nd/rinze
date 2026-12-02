@@ -4,11 +4,13 @@ struct PanelLine {
     let text: String
     let note: String?
     let secondary: Bool
+    let selected: Bool
 
-    init(_ text: String, note: String? = nil, secondary: Bool = false) {
+    init(_ text: String, note: String? = nil, secondary: Bool = false, selected: Bool = false) {
         self.text = text
         self.note = note
         self.secondary = secondary
+        self.selected = selected
     }
 }
 
@@ -67,16 +69,22 @@ final class Panel {
             .font: font,
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
+        let selectedAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.selectedControlTextColor,
+            .backgroundColor: NSColor.selectedContentBackgroundColor,
+        ]
         let attributed = NSMutableAttributedString()
         for (index, line) in lines.enumerated() {
             if index > 0 {
                 attributed.append(NSAttributedString(string: "\n", attributes: primaryAttrs))
             }
-            let baseAttrs = line.secondary ? secondaryAttrs : primaryAttrs
+            let baseAttrs = line.selected ? selectedAttrs : (line.secondary ? secondaryAttrs : primaryAttrs)
+            let noteAttrs = line.selected ? selectedAttrs : secondaryAttrs
             attributed.append(NSAttributedString(string: line.text, attributes: baseAttrs))
             if let note = line.note, !note.isEmpty {
                 attributed.append(
-                    NSAttributedString(string: "  \(note)", attributes: secondaryAttrs))
+                    NSAttributedString(string: "  \(note)", attributes: noteAttrs))
             }
         }
         label.attributedStringValue = attributed

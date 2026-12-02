@@ -76,6 +76,7 @@ struct Config {
 
 struct Seen {
     word: String,
+    context: String,
     count: u32,
     last: u64,
 }
@@ -87,16 +88,21 @@ struct History {
 }
 
 impl History {
-    fn record(&mut self, key: &str, word: &str) {
+    fn record(&mut self, key: &str, word: &str, left_context: &str) {
         self.clock += 1;
+        let context = learning::normalize_context(left_context);
         let seen = self.choices.entry(key.to_string()).or_default();
-        match seen.iter_mut().find(|s| s.word == word) {
+        match seen
+            .iter_mut()
+            .find(|s| s.word == word && s.context == context)
+        {
             Some(s) => {
                 s.count += 1;
                 s.last = self.clock;
             }
             None => seen.push(Seen {
                 word: word.to_string(),
+                context,
                 count: 1,
                 last: self.clock,
             }),
@@ -132,12 +138,18 @@ impl Shape {
                 .iter()
                 .map(|s| Choice {
                     word: s.word.clone(),
+                    context: s.context.clone(),
                     last: s.last,
+                    learned: true,
                 })
                 .collect();
             return learning::bonus(&choices, word, left_context);
         }
-        let Some(choice) = choices.iter().find(|c| c.word == word) else {
+        let Some(choice) = choices
+            .iter()
+            .filter(|c| c.word == word)
+            .max_by_key(|c| c.last)
+        else {
             return 0.0;
         };
         let newer = choices.iter().filter(|c| c.last > choice.last).count();
@@ -184,7 +196,7 @@ impl Scene {
     fn commit(&self, word: &str, history: &mut History, config: Config) {
         let sent = self.top(history, config).as_deref() != Some(word);
         if config.policy == Policy::EveryCommit || sent {
-            history.record(&self.key, word);
+            history.record(&self.key, word, &self.left);
         }
     }
 
@@ -325,7 +337,7 @@ impl Converter for Oracle<'_> {
 
     fn purge(&mut self, _: &Midashi, _: &str) {}
 
-    fn committed(&mut self, _: &Midashi, _: &str, _: Pick) {}
+    fn committed(&mut self, _: &Query, _: &str, _: Pick) {}
 }
 
 fn keys(text: &str) -> Vec<Key> {

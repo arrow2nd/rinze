@@ -41,6 +41,13 @@ impl UserDictionary {
         self.dict.lookup(key)
     }
 
+    pub fn prefix_lookup<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.dict.prefix_lookup(prefix)
+    }
+
     pub fn annotation(&self, key: &str, word: &str) -> Option<&str> {
         self.dict.annotation(key, word)
     }

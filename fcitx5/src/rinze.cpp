@@ -132,6 +132,10 @@ std::string rinzeKey(const Key &key) {
         return "enter";
     case FcitxKey_BackSpace:
         return "backspace";
+    case FcitxKey_ISO_Left_Tab:
+        return "shift-tab";
+    case FcitxKey_Tab:
+        return key.states().test(KeyState::Shift) ? "shift-tab" : "tab";
     default:
         break;
     }
@@ -259,6 +263,47 @@ private:
     size_t pages_;
     std::vector<Text> labels_;
     std::vector<std::unique_ptr<RinzeCandidate>> words_;
+};
+
+class RinzePredictionWord final : public fcitx::CandidateWord {
+public:
+    RinzePredictionWord(std::string word, std::string annotation)
+        : CandidateWord(Text(std::move(word))) {
+        if (!annotation.empty()) {
+            setComment(Text(std::move(annotation)));
+        }
+    }
+
+    void select(InputContext *) const override {}
+};
+
+class RinzePredictions final : public fcitx::CandidateList {
+public:
+    explicit RinzePredictions(const RinzeResponse *response)
+        : cursor_(rinze_response_prediction_selected(response)) {
+        size_t count = rinze_response_prediction_count(response);
+        for (size_t i = 0; i < count; i++) {
+            labels_.emplace_back();
+            words_.push_back(std::make_unique<RinzePredictionWord>(
+                rinze_response_prediction_word(response, i),
+                rinze_response_prediction_annotation(response, i)));
+        }
+    }
+
+    const Text &label(int idx) const override { return labels_.at(idx); }
+    const fcitx::CandidateWord &candidate(int idx) const override {
+        return *words_.at(idx);
+    }
+    int size() const override { return static_cast<int>(words_.size()); }
+    int cursorIndex() const override { return cursor_; }
+    fcitx::CandidateLayoutHint layoutHint() const override {
+        return fcitx::CandidateLayoutHint::Vertical;
+    }
+
+private:
+    int cursor_;
+    std::vector<Text> labels_;
+    std::vector<std::unique_ptr<RinzePredictionWord>> words_;
 };
 
 class RinzeModeAction final : public fcitx::Action {
@@ -776,6 +821,8 @@ void RinzeState::render() {
             panel.setCandidateList(std::make_unique<RinzePage>(*this, shown_.get()));
             aux.push_back("[" + std::to_string(rinze_response_page(shown_.get()) + 1) + "/" +
                           std::to_string(rinze_response_pages(shown_.get())) + "]");
+        } else if (rinze_response_prediction_count(shown_.get()) > 0) {
+            panel.setCandidateList(std::make_unique<RinzePredictions>(shown_.get()));
         } else {
             std::string annotation = rinze_response_annotation(shown_.get());
             if (!annotation.empty()) {

@@ -161,6 +161,29 @@ impl Dictionary {
         self.written_of(key).map(word_of)
     }
 
+    /// `prefix` で始まる見出しと、その候補 (注釈を除く) の組を見出しの辞書順で返す。
+    pub fn prefix_lookup<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let start = if prefix.is_empty() {
+            self.entries.len()
+        } else {
+            self.entries
+                .partition_point(|e| e.key.of(&self.text) < prefix)
+        };
+        self.entries[start..]
+            .iter()
+            .take_while(move |e| e.key.of(&self.text).starts_with(prefix))
+            .flat_map(move |e| {
+                let key = e.key.of(&self.text);
+                let range = e.written.start as usize..e.written.end as usize;
+                self.written[range]
+                    .iter()
+                    .map(move |span| (key, word_of(span.of(&self.text))))
+            })
+    }
+
     /// 候補 `word` の辞書での書き方 (注釈を含む)。
     pub fn written(&self, key: &str, word: &str) -> Option<&str> {
         self.written_of(key)
@@ -725,5 +748,23 @@ mod tests {
         assert!(updated.contains("(skk-ignore-dic-word \"foo\\\\\")"));
         let dict = Dictionary::parse(&updated);
         assert_eq!(dict.ignored("きごう"), ["foo\\"]);
+    }
+
+    #[test]
+    fn 前方一致で見出しと候補を引ける() {
+        let dict = Dictionary::parse("あ /亜/\nあした /明日/朝;あさ/\nあさ /朝/\nいし /石/\n");
+        let hits: Vec<(&str, &str)> = dict.prefix_lookup("あし").collect();
+        assert_eq!(hits, [("あした", "明日"), ("あした", "朝")]);
+        let all_a: Vec<(&str, &str)> = dict.prefix_lookup("あ").collect();
+        assert_eq!(
+            all_a,
+            [
+                ("あ", "亜"),
+                ("あさ", "朝"),
+                ("あした", "明日"),
+                ("あした", "朝")
+            ]
+        );
+        assert_eq!(dict.prefix_lookup("").count(), 0);
     }
 }

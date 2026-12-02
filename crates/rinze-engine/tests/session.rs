@@ -43,7 +43,9 @@ struct Table {
     registered: Vec<Registered>,
     purged: Vec<Registered>,
     committed: Vec<(String, String, Pick)>,
+    committed_contexts: Vec<String>,
     annotations: HashMap<(String, String), String>,
+    predictions: HashMap<String, Vec<(String, String)>>,
 }
 
 fn table(entries: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {
@@ -116,14 +118,20 @@ impl Converter for Table {
         }
     }
 
-    fn committed(&mut self, midashi: &Midashi, word: &str, pick: Pick) {
-        self.committed.push((midashi.key(), word.to_string(), pick));
+    fn committed(&mut self, query: &Query, word: &str, pick: Pick) {
+        self.committed
+            .push((query.midashi.key(), word.to_string(), pick));
+        self.committed_contexts.push(query.left_context.to_string());
     }
 
     fn annotation(&self, midashi: &Midashi, word: &str) -> Option<String> {
         self.annotations
             .get(&(midashi.key(), word.to_string()))
             .cloned()
+    }
+
+    fn predict(&mut self, _left_context: &str, reading: &str) -> Vec<(String, String)> {
+        self.predictions.get(reading).cloned().unwrap_or_default()
     }
 }
 
@@ -151,6 +159,8 @@ impl<C: Converter> Editor<C> {
                 ("<Space>", Key::Space),
                 ("<CR>", Key::Enter),
                 ("<BS>", Key::Backspace),
+                ("<Tab>", Key::Tab),
+                ("<S-Tab>", Key::BackTab),
                 ("<C-g>", Key::Cancel),
                 ("<C-j>", Key::Kakutei),
                 ("<C-q>", Key::ToggleHalfwidth),
@@ -177,7 +187,8 @@ impl<C: Converter> Editor<C> {
                     self.buffer.pop();
                 }
                 Key::Char(c) => self.buffer.push(c),
-                Key::Cancel | Key::Kakutei | Key::ToggleHalfwidth => {}
+                Key::Tab => self.buffer.push('\t'),
+                Key::BackTab | Key::Cancel | Key::Kakutei | Key::ToggleHalfwidth => {}
             }
         }
         self.last = res;
@@ -1407,8 +1418,8 @@ impl Converter for Scripted {
 
     fn purge(&mut self, _: &Midashi, _: &str) {}
 
-    fn committed(&mut self, midashi: &Midashi, word: &str, _: Pick) {
-        let okuri = midashi.okuri().map_or("", |o| o.kana.as_str());
+    fn committed(&mut self, query: &Query, word: &str, _: Pick) {
+        let okuri = query.midashi.okuri().map_or("", |o| o.kana.as_str());
         self.committed.push(format!("{word}{okuri}"));
     }
 }
@@ -1764,4 +1775,76 @@ fn インライン変換と候補一覧で辞書注釈を返す() {
     assert_eq!(page.items[0].annotation.as_deref(), Some("つぎの日"));
     assert_eq!(page.items[1].word, "明");
     assert_eq!(page.items[1].annotation, None);
+}
+
+#[test]
+fn 確定時の通知に変換開始時の左文脈を渡す() {
+    let mut ed = Editor::new(Table::new(&[
+        ("さとう", &["佐藤"]),
+        ("ひろし", &["ヒロシ", "浩"]),
+    ]));
+    ed.type_keys("Satou<Space><CR>Hirosi<Space><Space>");
+    let res = ed.flush();
+    assert_eq!(ed.buffer, "佐藤");
+    assert_eq!(res.commit, "浩");
+    assert_eq!(ed.table.committed_contexts, ["", "佐藤"]);
+}
+
+#[test]
+fn 見出し入力中の予測候補を_tab_で選び_c_g_や_space_で切り替えられる() {
+    let mut table = Table::new(&[("ひ", &["日"])]);
+    table.predictions.insert(
+        "ひ".into(),
+        vec![
+            ("ひろし".into(), "浩".into()),
+            ("ひみつ".into(), "秘密".into()),
+        ],
+    );
+    let mut ed = Editor::new(table);
+
+    ed.type_keys("<Tab>");
+    assert_eq!(ed.buffer, "\t");
+    ed.buffer.clear();
+
+    ed.type_keys("Hi");
+    let preds = ed.last.predictions.as_ref().unwrap();
+    assert_eq!((preds.items.len(), preds.selected), (2, None));
+    assert_eq!(ed.preedit(), "▽ひ");
+
+    ed.type_keys("<Tab>");
+    assert_eq!(ed.last.predictions.as_ref().unwrap().selected, Some(0));
+    assert_eq!(ed.preedit(), "▼浩");
+
+    ed.type_keys("<Tab>");
+    assert_eq!(ed.last.predictions.as_ref().unwrap().selected, Some(1));
+    assert_eq!(ed.preedit(), "▼秘密");
+
+    ed.type_keys("<S-Tab>");
+    assert_eq!(ed.last.predictions.as_ref().unwrap().selected, Some(0));
+
+    ed.type_keys("<C-g>");
+    assert_eq!(ed.last.predictions.as_ref().unwrap().selected, None);
+    assert_eq!(ed.preedit(), "▽ひ");
+
+    ed.type_keys("<Tab><Space>");
+    assert_eq!(ed.preedit(), "▼日");
+}
+
+#[test]
+fn 予測候補を_enter_や次の文字で確定すると確定通知が届く() {
+    let mut table = Table::new(&[("ひ", &["日"])]);
+    table
+        .predictions
+        .insert("ひ".into(), vec![("ひろし".into(), "浩".into())]);
+    let mut ed = Editor::new(table);
+
+    ed.type_keys("Hi<Tab><CR>");
+    assert_eq!(ed.buffer, "浩");
+    assert_eq!(
+        ed.table.committed.last(),
+        Some(&("ひろし".into(), "浩".into(), Pick::Other))
+    );
+
+    ed.type_keys("Hi<Tab>ha");
+    assert_eq!(ed.buffer, "浩浩は");
 }

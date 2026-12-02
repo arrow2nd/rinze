@@ -463,7 +463,7 @@ void typing(Instance *instance) {
     auto second = t.converted();
     t.ic()->focusOut();
     FCITX_ASSERT(t.preedit().empty()) << t.preedit();
-    FCITX_ASSERT(!contains(readFile(history), "あした\t")) << readFile(history);
+    FCITX_ASSERT(!contains(readFile(history), "あした\t" + second + "\t")) << readFile(history);
     t.ic()->focusIn();
     FCITX_ASSERT(t.modeLabel() == "aA") << t.modeLabel();
     FCITX_ASSERT(!t.press("a")) << "フォーカス喪失後は ASCII モードなのでアプリへ通す";

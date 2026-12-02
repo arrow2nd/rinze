@@ -148,8 +148,8 @@ check(
 )
 check(
   '見出しはコマンドラインに入れず、カーソルの位置に重ねて出す',
-  { snap(3).cmdline, snap(3).preedit, snap(3).floats },
-  { '', '▽かんじ', { '▽かんじ' } }
+  { snap(3).cmdline, snap(3).preedit, snap(3).floats[1] },
+  { '', '▽かんじ', '▽かんじ' }
 )
 check('Space で漢字まで送れる', send_space_until('漢字'), true)
 type_keys('<CR>' .. S)
@@ -263,8 +263,8 @@ check(
 )
 check(
   'コマンドラインはひらがなで始まり、挿入モードの見出しと混ざらない',
-  { snap(3).mode, snap(4).preedit, snap(4).floats },
-  { 'hiragana', '▽かんじ', { '▽かんじ' } }
+  { snap(3).mode, snap(4).preedit, snap(4).floats[1] },
+  { 'hiragana', '▽かんじ', '▽かんじ' }
 )
 check(
   'コマンドラインから戻ると、挿入モードの見出しとモードはそのまま',

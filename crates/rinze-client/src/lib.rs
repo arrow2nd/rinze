@@ -21,7 +21,7 @@ use rmpv::Value;
 pub use left_context::{LeftContext, Origin, Surrounding, left_context};
 
 use left_context::PreeditTrail;
-pub use response::{CandidatePage, Minibuffer, Mode, Response};
+pub use response::{CandidatePage, Minibuffer, Mode, PredictionItem, Predictions, Response};
 
 use launch::{Blocked, Launcher};
 use rpc::{CallError, Connection};

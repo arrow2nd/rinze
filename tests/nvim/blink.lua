@@ -116,9 +116,9 @@ local function type_into(line, keys)
   return buffer_text(), snapshots
 end
 
-local function in_history(prefix)
+local function in_history(prefix, learned_only)
   for _, line in ipairs(vim.fn.filereadable(history) == 1 and vim.fn.readfile(history) or {}) do
-    if vim.startswith(line, prefix) then
+    if vim.startswith(line, prefix) and (not learned_only or not vim.endswith(line, '\tpredict')) then
       return true
     end
   end
@@ -211,7 +211,7 @@ check(
   { text, snaps[1].preedit, snaps[1].menu },
   { menu[1], '', nil }
 )
-check('先頭の候補の確定は学習の履歴に書かない', in_history('あした\t'), false)
+check('先頭の候補の確定は学習の履歴に書かない', in_history('あした\t', true), false)
 
 text, snaps = type_into('', 'Asita' .. wait_menu .. '<C-n>' .. settle .. snap .. '<C-y>' .. settle .. snap)
 check('C-n で選んだ候補が仮に入る', { snaps[1].buffer, snaps[1].preedit }, { menu[2], '▽あした' })

@@ -34,6 +34,8 @@ pub enum Key {
     Space,
     Enter,
     Backspace,
+    Tab,
+    BackTab,
     /// SKK の `C-g`。
     Cancel,
     /// SKK の `C-j`。
@@ -116,10 +118,14 @@ pub trait Converter {
     fn purge(&mut self, midashi: &Midashi, word: &str);
     /// 候補を確定した。確定のしかた (Enter、次の文字、一覧からの選択、モードの切り替え、flush、辞書登録など) によらず、
     /// 確定した文字列に候補を含めるたびに 1 回呼ぶ。`word` は送りがなを含まない。
-    fn committed(&mut self, midashi: &Midashi, word: &str, pick: Pick);
+    fn committed(&mut self, query: &Query, word: &str, pick: Pick);
     /// 候補の辞書注釈を返す。注釈が無い場合や生成候補は None。
     fn annotation(&self, _midashi: &Midashi, _word: &str) -> Option<String> {
         None
+    }
+    /// 見出し入力中 (▽) の読みに対して、前方一致の予測候補 `(reading, word)` を良い順に返す。
+    fn predict(&mut self, _left_context: &str, _reading: &str) -> Vec<(String, String)> {
+        Vec::new()
     }
 }
 
@@ -141,6 +147,8 @@ pub struct Response {
     pub annotation: Option<String>,
     /// 入力中の階層 (辞書登録中ならいちばん内側の入力欄) の候補一覧。
     pub candidates: Option<CandidatePage>,
+    /// 見出し入力中 (▽) の予測候補一覧。予測候補が無いときや見出し入力中以外は None。
+    pub predictions: Option<Predictions>,
     /// 辞書登録の入力欄か、辞書から消すかの問いがあるときだけ、いちばん内側のもの。
     pub minibuffer: Option<Minibuffer>,
     /// 次のキーを受ける階層 (辞書登録中ならいちばん内側の入力欄) のモード。
@@ -182,6 +190,23 @@ pub struct CandidatePage {
     pub items: Vec<CandidateItem>,
     pub page: usize,
     pub pages: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredictionItem {
+    /// 予測された表記。
+    pub word: String,
+    /// 対応する見出しの読み (ひらがな)。
+    pub reading: String,
+    /// 辞書注釈。無い場合は None。
+    pub annotation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Predictions {
+    pub items: Vec<PredictionItem>,
+    /// Tab / Shift-Tab で選択中のインデックス。未選択なら None。
+    pub selected: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -237,7 +262,16 @@ enum KanaKey {
     Space,
     Enter,
     Backspace,
+    Tab,
+    BackTab,
     Cancel,
+}
+
+#[derive(Debug, Default)]
+struct PredictionState {
+    queried: Option<(String, String)>,
+    items: Vec<(String, String)>,
+    selected: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -248,6 +282,7 @@ enum Phase {
     Midashi {
         kana: String,
         roman: Romaji,
+        pred: PredictionState,
     },
     Okuri {
         kana: String,
@@ -283,6 +318,7 @@ impl Default for Phase {
 #[derive(Debug)]
 struct Conversion {
     midashi: Midashi,
+    left_context: String,
     candidates: Candidates,
     generated: bool,
     cursor: Cursor,
@@ -294,6 +330,7 @@ struct Candidates(Vec<String>);
 #[derive(Debug)]
 struct Registration {
     origin: Origin,
+    left_context: String,
     text: String,
     inner: Session,
 }
@@ -470,6 +507,7 @@ impl Session {
             preedit: self.preedit(),
             annotation: self.annotation(converter),
             candidates: self.page(converter),
+            predictions: self.predictions(converter),
             minibuffer: self.minibuffer(1),
             mode: self.mode(),
             passthrough: matches!(self.input, Input::Latin(Latin::Ascii)),
@@ -518,6 +556,13 @@ impl Session {
             return None;
         };
         kana.page(converter)
+    }
+
+    fn predictions(&self, converter: Option<&dyn Converter>) -> Option<Predictions> {
+        let Input::Kana(kana) = &self.input else {
+            return None;
+        };
+        kana.predictions(converter)
     }
 }
 
@@ -572,6 +617,8 @@ impl KanaKey {
             Key::Space => KanaKey::Space,
             Key::Enter => KanaKey::Enter,
             Key::Backspace => KanaKey::Backspace,
+            Key::Tab => KanaKey::Tab,
+            Key::BackTab => KanaKey::BackTab,
             Key::Cancel => KanaKey::Cancel,
             Key::Kakutei => KanaKey::Switch(Switch::Kakutei),
             Key::ToggleHalfwidth => KanaKey::Switch(Switch::ToggleHalfwidth),
@@ -616,9 +663,9 @@ impl Script {
 
 impl KanaInput {
     fn step(&mut self, key: Key, step: &mut Step) -> bool {
-        match mem::take(&mut self.phase) {
+        let handled = match mem::take(&mut self.phase) {
             Phase::Direct { roman } => self.direct(roman, key, step),
-            Phase::Midashi { kana, roman } => self.midashi(kana, roman, key, step),
+            Phase::Midashi { kana, roman, pred } => self.midashi(kana, roman, pred, key, step),
             Phase::Okuri {
                 kana,
                 consonant,
@@ -638,13 +685,60 @@ impl KanaInput {
                 reg,
                 trailing_roman,
             } => self.register(reg, trailing_roman, key, step),
+        };
+        self.refresh_predictions(step);
+        handled
+    }
+
+    fn refresh_predictions(&mut self, step: &mut Step) {
+        let Phase::Midashi { kana, roman, pred } = &mut self.phase else {
+            return;
+        };
+        let reading = format!("{kana}{}", roman.clone().flush());
+        if reading.is_empty() {
+            pred.queried = None;
+            pred.items.clear();
+            pred.selected = None;
+            return;
         }
+        let left_context = step.left_context_with_commit();
+        if pred
+            .queried
+            .as_ref()
+            .is_some_and(|(l, r)| l == &left_context && r == &reading)
+        {
+            return;
+        }
+        pred.items = step.converter.predict(&left_context, &reading);
+        pred.queried = Some((left_context, reading));
+        pred.selected = None;
     }
 
     fn flush(&mut self, step: &mut Step) {
         let hiragana = match mem::take(&mut self.phase) {
             Phase::Direct { mut roman } => roman.flush().to_string(),
-            Phase::Midashi { kana, mut roman } => kana + roman.flush(),
+            Phase::Midashi {
+                kana,
+                mut roman,
+                pred,
+            } => {
+                if let Some(i) = pred.selected
+                    && let Some((reading, word)) = pred.items.get(i)
+                {
+                    let left = pred.queried.as_ref().map_or("", |(l, _)| l.as_str());
+                    let midashi = Midashi::Kana {
+                        reading: reading.clone(),
+                        okuri: None,
+                    };
+                    return step.commit_candidate(
+                        &midashi.query(left),
+                        word,
+                        Pick::Other,
+                        self.script,
+                    );
+                }
+                kana + roman.flush()
+            }
             Phase::Okuri { kana, .. } => kana,
             Phase::Abbrev { text } => return step.commit.push_str(&text),
             Phase::Henkan { conv, .. } => return conv.commit_displayed(self.script, step),
@@ -668,6 +762,7 @@ impl KanaInput {
                 self.phase = Phase::Midashi {
                     kana: String::new(),
                     roman: Romaji::default(),
+                    pred: PredictionState::default(),
                 };
                 return true;
             }
@@ -687,14 +782,18 @@ impl KanaInput {
                 step.commit.push_str(&self.script.render(roman.flush()));
                 let mut roman = Romaji::default();
                 let kana = roman.feed(c.to_ascii_lowercase());
-                self.phase = Phase::Midashi { kana, roman };
+                self.phase = Phase::Midashi {
+                    kana,
+                    roman,
+                    pred: PredictionState::default(),
+                };
                 return true;
             }
             KanaKey::RomanContinuation(c) | KanaKey::Char(c) => {
                 step.commit.push_str(&self.script.render(&roman.feed(c)));
                 true
             }
-            KanaKey::Space | KanaKey::Enter => {
+            KanaKey::Space | KanaKey::Enter | KanaKey::Tab | KanaKey::BackTab => {
                 step.commit.push_str(&self.script.render(roman.flush()));
                 false
             }
@@ -710,9 +809,12 @@ impl KanaInput {
     }
 
     fn reading(&self) -> Option<String> {
-        let Phase::Midashi { kana, roman } = &self.phase else {
+        let Phase::Midashi { kana, roman, pred } = &self.phase else {
             return None;
         };
+        if pred.selected.is_some() {
+            return None;
+        }
         let reading = format!("{kana}{}", roman.clone().flush());
         (!reading.is_empty()).then_some(reading)
     }
@@ -731,7 +833,7 @@ impl KanaInput {
             return false;
         };
         let pick = if index == 0 { Pick::First } else { Pick::Other };
-        step.commit_candidate(&midashi, word, pick, self.script);
+        step.commit_candidate(&midashi.query(&left_context), word, pick, self.script);
         self.phase = Phase::default();
         true
     }
@@ -751,11 +853,81 @@ impl KanaInput {
         self.phase = Phase::Midashi {
             kana: String::new(),
             roman: Romaji::default(),
+            pred: PredictionState::default(),
         };
     }
 
-    fn midashi(&mut self, mut kana: String, mut roman: Romaji, key: Key, step: &mut Step) -> bool {
+    fn commit_prediction(&self, pred: &PredictionState, index: usize, step: &mut Step) {
+        if let Some((reading, word)) = pred.items.get(index) {
+            let left = pred.queried.as_ref().map_or("", |(l, _)| l.as_str());
+            let midashi = Midashi::Kana {
+                reading: reading.clone(),
+                okuri: None,
+            };
+            step.commit_candidate(&midashi.query(left), word, Pick::Other, self.script);
+        }
+    }
+
+    fn midashi(
+        &mut self,
+        mut kana: String,
+        mut roman: Romaji,
+        mut pred: PredictionState,
+        key: Key,
+        step: &mut Step,
+    ) -> bool {
+        if let Some(selected) = pred.selected {
+            match key {
+                Key::Tab => {
+                    if !pred.items.is_empty() {
+                        pred.selected = Some((selected + 1) % pred.items.len());
+                    }
+                    self.phase = Phase::Midashi { kana, roman, pred };
+                    return true;
+                }
+                Key::BackTab => {
+                    if !pred.items.is_empty() {
+                        pred.selected = Some(if selected == 0 {
+                            pred.items.len() - 1
+                        } else {
+                            selected - 1
+                        });
+                    }
+                    self.phase = Phase::Midashi { kana, roman, pred };
+                    return true;
+                }
+                Key::Enter | Key::Kakutei => {
+                    self.commit_prediction(&pred, selected, step);
+                    return true;
+                }
+                Key::Cancel => {
+                    pred.selected = None;
+                    self.phase = Phase::Midashi { kana, roman, pred };
+                    return true;
+                }
+                Key::Space => {
+                    pred.selected = None;
+                }
+                Key::Backspace => {
+                    pred.selected = None;
+                }
+                Key::Char(_) | Key::ToggleHalfwidth => {
+                    self.commit_prediction(&pred, selected, step);
+                    return self.direct(Romaji::default(), key, step);
+                }
+            }
+        }
         match KanaKey::of(key, &roman) {
+            KanaKey::Tab => {
+                if !pred.items.is_empty() {
+                    pred.selected = Some(0);
+                }
+            }
+            KanaKey::BackTab => {
+                if !pred.items.is_empty() {
+                    pred.selected = Some(pred.items.len() - 1);
+                }
+            }
             KanaKey::Switch(switch) => {
                 kana.push_str(roman.flush());
                 self.commit_midashi(&kana, switch, step);
@@ -802,7 +974,7 @@ impl KanaInput {
             }
             KanaKey::Cancel => return true,
         }
-        self.phase = Phase::Midashi { kana, roman };
+        self.phase = Phase::Midashi { kana, roman, pred };
         true
     }
 
@@ -820,7 +992,7 @@ impl KanaInput {
             KanaKey::RomanContinuation(c) | KanaKey::Char(c) => {
                 self.feed_okuri(kana, consonant, roman, c, step)
             }
-            KanaKey::Space | KanaKey::Abbrev | KanaKey::Purge => {
+            KanaKey::Space | KanaKey::Abbrev | KanaKey::Purge | KanaKey::Tab | KanaKey::BackTab => {
                 self.phase = Phase::Okuri {
                     kana,
                     consonant,
@@ -832,6 +1004,7 @@ impl KanaInput {
                 self.phase = Phase::Midashi {
                     kana,
                     roman: Romaji::default(),
+                    pred: PredictionState::default(),
                 }
             }
             KanaKey::Cancel => {}
@@ -888,6 +1061,7 @@ impl KanaInput {
                     return true;
                 }
             }
+            Key::Tab | Key::BackTab => {}
             Key::Cancel => return true,
         }
         self.phase = Phase::Abbrev { text };
@@ -906,6 +1080,7 @@ impl KanaInput {
             Some(candidates) => Phase::Henkan {
                 conv: Conversion {
                     midashi,
+                    left_context,
                     candidates,
                     generated,
                     cursor: Cursor::Inline(0),
@@ -915,6 +1090,7 @@ impl KanaInput {
             None if step.registration_depth < MAX_REGISTRATION_DEPTH => Phase::Register {
                 reg: Box::new(Registration::new(
                     Origin::NoCandidates(midashi),
+                    left_context,
                     step.registration_depth + 1,
                 )),
                 trailing_roman,
@@ -936,9 +1112,11 @@ impl KanaInput {
                     && !conv.advance_to_generated(step)
                     && step.registration_depth < MAX_REGISTRATION_DEPTH
                 {
+                    let left_context = conv.left_context.clone();
                     self.phase = Phase::Register {
                         reg: Box::new(Registration::new(
                             Origin::Candidates(conv),
+                            left_context,
                             step.registration_depth + 1,
                         )),
                         trailing_roman,
@@ -966,7 +1144,12 @@ impl KanaInput {
             }
             (Key::Char(c), Cursor::Page(page)) => {
                 if let Some(word) = conv.page_word(page, c) {
-                    step.commit_candidate(&conv.midashi, word, Pick::Other, self.script);
+                    step.commit_candidate(
+                        &conv.midashi.query(&conv.left_context),
+                        word,
+                        Pick::Other,
+                        self.script,
+                    );
                     self.phase = Phase::Direct {
                         roman: trailing_roman,
                     };
@@ -994,6 +1177,7 @@ impl KanaInput {
                 conv.commit_displayed(self.script, step);
                 return self.direct(trailing_roman, key, step);
             }
+            (Key::Tab | Key::BackTab, Cursor::Inline(_)) => {}
         }
         self.phase = Phase::Henkan {
             conv,
@@ -1040,7 +1224,7 @@ impl KanaInput {
                 };
                 return true;
             }
-            Key::ToggleHalfwidth => {}
+            Key::ToggleHalfwidth | Key::Tab | Key::BackTab => {}
         }
         self.phase = Phase::Purge {
             conv,
@@ -1065,7 +1249,12 @@ impl KanaInput {
                 Key::Enter if !reg.text.is_empty() => {
                     let word = reg.word_without_okuri();
                     step.converter.register(reg.midashi(), word);
-                    step.commit_candidate(reg.midashi(), word, Pick::Other, self.script);
+                    step.commit_candidate(
+                        &reg.midashi().query(&reg.left_context),
+                        word,
+                        Pick::Other,
+                        self.script,
+                    );
                     self.phase = Phase::Direct {
                         roman: trailing_roman,
                     };
@@ -1080,7 +1269,7 @@ impl KanaInput {
                 }
                 Key::Space => reg.text.push(' '),
                 Key::Char(c) => reg.text.push(c),
-                Key::Kakutei | Key::ToggleHalfwidth => {}
+                Key::Kakutei | Key::ToggleHalfwidth | Key::Tab | Key::BackTab => {}
             }
         }
         self.phase = Phase::Register {
@@ -1094,7 +1283,15 @@ impl KanaInput {
         let render = |hiragana: &str| self.script.render(hiragana);
         match &self.phase {
             Phase::Direct { roman } => roman.pending().to_string(),
-            Phase::Midashi { kana, roman } => format!("▽{}{}", render(kana), roman.pending()),
+            Phase::Midashi { kana, roman, pred } => {
+                if let Some(i) = pred.selected
+                    && let Some((_, word)) = pred.items.get(i)
+                {
+                    format!("▼{word}")
+                } else {
+                    format!("▽{}{}", render(kana), roman.pending())
+                }
+            }
             Phase::Okuri { kana, roman, .. } => format!("▽{}*{}", render(kana), roman.pending()),
             Phase::Abbrev { text } => format!("▽{text}"),
             Phase::Henkan {
@@ -1173,6 +1370,34 @@ impl KanaInput {
             pages: conv.pages(),
         })
     }
+
+    fn predictions(&self, converter: Option<&dyn Converter>) -> Option<Predictions> {
+        match &self.phase {
+            Phase::Midashi { pred, .. } if !pred.items.is_empty() => {
+                let items = pred
+                    .items
+                    .iter()
+                    .map(|(reading, word)| {
+                        let midashi = Midashi::Kana {
+                            reading: reading.clone(),
+                            okuri: None,
+                        };
+                        PredictionItem {
+                            word: word.clone(),
+                            reading: reading.clone(),
+                            annotation: converter.and_then(|c| c.annotation(&midashi, word)),
+                        }
+                    })
+                    .collect();
+                Some(Predictions {
+                    items,
+                    selected: pred.selected,
+                })
+            }
+            Phase::Register { reg, .. } => reg.inner.predictions(converter),
+            _ => None,
+        }
+    }
 }
 
 impl Step<'_> {
@@ -1180,9 +1405,9 @@ impl Step<'_> {
         format!("{}{}", self.left_context, self.commit)
     }
 
-    fn commit_candidate(&mut self, midashi: &Midashi, word: &str, pick: Pick, script: Script) {
-        self.commit.push_str(&midashi.surface(word, script));
-        self.converter.committed(midashi, word, pick);
+    fn commit_candidate(&mut self, query: &Query, word: &str, pick: Pick, script: Script) {
+        self.commit.push_str(&query.midashi.surface(word, script));
+        self.converter.committed(query, word, pick);
     }
 }
 
@@ -1240,6 +1465,7 @@ impl Midashi {
             Midashi::Kana { reading, .. } => Phase::Midashi {
                 kana: reading,
                 roman: Romaji::default(),
+                pred: PredictionState::default(),
             },
             Midashi::Abbrev(text) => Phase::Abbrev { text },
         }
@@ -1247,9 +1473,10 @@ impl Midashi {
 }
 
 impl Registration {
-    fn new(origin: Origin, depth: usize) -> Self {
+    fn new(origin: Origin, left_context: String, depth: usize) -> Self {
         Self {
             origin,
+            left_context,
             text: String::new(),
             inner: Session::with_registration_depth(depth),
         }
@@ -1290,6 +1517,7 @@ fn cancel_no_candidates(midashi: Midashi, trailing_roman: Romaji) -> Phase {
         Midashi::Kana { reading, okuri } => Phase::Midashi {
             kana: format!("{reading}{}", okuri.map_or(String::new(), |o| o.kana)),
             roman: trailing_roman,
+            pred: PredictionState::default(),
         },
         Midashi::Abbrev(text) => Phase::Abbrev { text },
     }
@@ -1342,7 +1570,12 @@ impl Conversion {
         match self.cursor {
             Cursor::Inline(i) => {
                 let pick = if i == 0 { Pick::First } else { Pick::Other };
-                step.commit_candidate(&self.midashi, &self.candidates[i], pick, script);
+                step.commit_candidate(
+                    &self.midashi.query(&self.left_context),
+                    &self.candidates[i],
+                    pick,
+                    script,
+                );
             }
             Cursor::Page(_) => step.commit.push_str(&self.midashi.typed(script)),
         }

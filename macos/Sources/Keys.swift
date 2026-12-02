@@ -2,6 +2,7 @@ import Cocoa
 
 enum KeyCode {
     static let enter: UInt16 = 36
+    static let tab: UInt16 = 48
     static let space: UInt16 = 49
     static let backspace: UInt16 = 51
     static let escape: UInt16 = 53
@@ -15,6 +16,7 @@ func keyName(
     keyCode: UInt16, characters: String?, charactersIgnoringModifiers: String?,
     modifiers: NSEvent.ModifierFlags
 ) -> String? {
+    let shift = modifiers.contains(.shift)
     let modifiers = modifiers.intersection([.control, .command, .option])
     if modifiers == .control {
         switch charactersIgnoringModifiers?.lowercased() {
@@ -31,6 +33,7 @@ func keyName(
     case KeyCode.space: return "space"
     case KeyCode.enter, KeyCode.keypadEnter: return "enter"
     case KeyCode.backspace: return "backspace"
+    case KeyCode.tab: return shift ? "shift-tab" : "tab"
     default: break
     }
     guard let characters, characters.unicodeScalars.count == 1,

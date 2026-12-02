@@ -71,6 +71,7 @@ macro_rules! verbose_log {
 }
 
 const GENERATE_WIDTH: usize = 8;
+const MAX_PREDICTIONS: usize = 5;
 /// zenz の点数づけと生成を待つ長さ。過ぎたら辞書と学習の履歴だけで変換を続ける。
 /// 負荷の無いときの最悪 (生成で約 110 ms、点数づけで約 90 ms) の 2 倍ほどにしてある
 const ZENZ_TIMEOUT: Duration = Duration::from_millis(250);
@@ -367,26 +368,68 @@ impl Backend {
             .or_else(|| self.dict.annotation(&key, word).map(str::to_string))
     }
 
-    /// 最初に出した候補をそのまま確定したときと、辞書の候補でない語 (生成した表記) は、並べ替えに使わないので記録しない。
-    pub fn committed(&self, midashi: &Midashi, word: &str, pick: Pick) {
-        if pick == Pick::First || matches!(self.learning, Learning::Off) {
+    /// 最初に出した候補をそのまま確定したときは予測用の履歴にだけ記録し (ランキング加点には使わない)、
+    /// 選び直して確定したときはランキング加点にも使う学習履歴に記録する。辞書の候補でない語 (生成した表記) は記録しない。
+    pub fn committed(&self, query: &Query, word: &str, pick: Pick) {
+        if matches!(self.learning, Learning::Off) {
             return;
         }
-        let in_dictionary = lookup(&self.dict, &self.user(), midashi)
+        if pick == Pick::First && query.midashi.okuri().is_some() {
+            return;
+        }
+        let in_dictionary = lookup(&self.dict, &self.user(), query.midashi)
             .iter()
             .any(|w| w == word);
         let Some(mut history) = self.history().filter(|_| in_dictionary) else {
             return;
         };
-        let key = midashi.key();
+        let key = query.midashi.key();
         let started = Instant::now();
-        match history.record(&key, word, now_millis()) {
+        let result = match pick {
+            Pick::First => history.record_committed(&key, word, query.left_context, now_millis()),
+            Pick::Other => history.record(&key, word, query.left_context, now_millis()),
+        };
+        match result {
             Ok(()) => verbose_log!(
                 "rinzed: {key} /{word}/ を学習の履歴に書いた {:.1}ms",
                 started.elapsed().as_secs_f64() * 1e3
             ),
             Err(e) => verbose_log!("rinzed: {key} /{word}/ を学習の履歴に書けなかった: {e}"),
         }
+    }
+
+    /// 見出し入力中 (▽) の読みに対して、確定履歴とユーザー辞書の前方一致から最大 [`MAX_PREDICTIONS`] 件の予測候補を返す。
+    pub fn predict(&self, left_context: &str, reading: &str) -> Vec<(String, String)> {
+        if reading.is_empty() {
+            return Vec::new();
+        }
+        let user = self.user();
+        let mut results: Vec<(String, String)> = Vec::new();
+        if let Some(history) = self.history() {
+            for (key, word) in history.predict(left_context, reading, MAX_PREDICTIONS * 2) {
+                if word == reading || user.ignored(&key).iter().any(|i| i == &word) {
+                    continue;
+                }
+                if !results.iter().any(|(_, w)| w == &word) {
+                    results.push((key, word));
+                    if results.len() == MAX_PREDICTIONS {
+                        return results;
+                    }
+                }
+            }
+        }
+        for (key, word) in user.prefix_lookup(reading) {
+            if key.ends_with(|c: char| c.is_ascii_lowercase()) || word == reading {
+                continue;
+            }
+            if !results.iter().any(|(_, w)| w == word) {
+                results.push((key.to_string(), word.to_string()));
+                if results.len() == MAX_PREDICTIONS {
+                    break;
+                }
+            }
+        }
+        results
     }
 }
 
@@ -415,12 +458,16 @@ impl Converter for SharedConverter<'_> {
         self.0.purge(midashi, word)
     }
 
-    fn committed(&mut self, midashi: &Midashi, word: &str, pick: Pick) {
-        self.0.committed(midashi, word, pick)
+    fn committed(&mut self, query: &Query, word: &str, pick: Pick) {
+        self.0.committed(query, word, pick)
     }
 
     fn annotation(&self, midashi: &Midashi, word: &str) -> Option<String> {
         self.0.annotation(midashi, word)
+    }
+
+    fn predict(&mut self, left_context: &str, reading: &str) -> Vec<(String, String)> {
+        self.0.predict(left_context, reading)
     }
 }
 
@@ -530,6 +577,8 @@ fn parse_key(name: &str) -> Result<Key, String> {
         ("space", ..) => Ok(Key::Space),
         ("enter", ..) => Ok(Key::Enter),
         ("backspace", ..) => Ok(Key::Backspace),
+        ("tab", ..) => Ok(Key::Tab),
+        ("shift-tab", ..) => Ok(Key::BackTab),
         ("ctrl-g", ..) => Ok(Key::Cancel),
         ("ctrl-j", ..) => Ok(Key::Kakutei),
         ("ctrl-q", ..) => Ok(Key::ToggleHalfwidth),
@@ -578,6 +627,26 @@ fn encode_response(r: &Response) -> Value {
             ("pages".into(), page.pages.into()),
         ])
     });
+    let predictions = r.predictions.as_ref().map_or(Value::Nil, |preds| {
+        let items = preds
+            .items
+            .iter()
+            .map(|item| {
+                Value::Array(vec![
+                    item.word.as_str().into(),
+                    item.reading.as_str().into(),
+                    item.annotation.as_deref().map_or(Value::Nil, Value::from),
+                ])
+            })
+            .collect();
+        Value::Map(vec![
+            ("items".into(), Value::Array(items)),
+            (
+                "selected".into(),
+                preds.selected.map_or(Value::Nil, Value::from),
+            ),
+        ])
+    });
     let minibuffer = r.minibuffer.as_ref().map_or(Value::Nil, |line| {
         Value::Map(vec![
             ("prompt".into(), line.prompt.as_str().into()),
@@ -594,6 +663,7 @@ fn encode_response(r: &Response) -> Value {
             r.annotation.as_deref().map_or(Value::Nil, Value::from),
         ),
         ("candidates".into(), candidates),
+        ("predictions".into(), predictions),
         ("minibuffer".into(), minibuffer),
         ("mode".into(), mode_name(r.mode).into()),
         ("passthrough".into(), r.passthrough.into()),
@@ -688,7 +758,7 @@ mod tests {
     #[test]
     fn zenz_が無くても辞書と学習の履歴の順で変換する() {
         let mut history = History::in_memory();
-        history.record("あした", "朝", 1).unwrap();
+        history.record("あした", "朝", "", 1).unwrap();
         let backend = Backend::new(
             Dictionary::parse("あした /明日/朝/晨/\n"),
             UserDictionary::in_memory(),
@@ -733,6 +803,37 @@ mod tests {
         assert_eq!(backend.annotation(&asita, "晨").as_deref(), Some("あさ"));
         assert_eq!(backend.annotation(&asita, "明日"), None);
         assert_eq!(backend.annotation(&asita, "朝"), None);
+    }
+
+    #[test]
+    fn 確定履歴とユーザー辞書の前方一致から左文脈優先で予測を返す() {
+        let mut history = History::in_memory();
+        history.record("ひろし", "浩", "佐藤", 10).unwrap();
+        history.record_committed("ひみつ", "秘密", "", 20).unwrap();
+        let mut user = UserDictionary::in_memory();
+        user.register(&kana("ひこうき", None), "飛行機").unwrap();
+        let backend = Backend::new(
+            Dictionary::parse("ひみつ /秘密/秘/\n"),
+            user,
+            None,
+            Learning::On(Mutex::new(history)),
+        );
+        assert_eq!(
+            backend.predict("佐藤", "ひ"),
+            [
+                ("ひろし".to_string(), "浩".to_string()),
+                ("ひみつ".to_string(), "秘密".to_string()),
+                ("ひこうき".to_string(), "飛行機".to_string()),
+            ]
+        );
+        assert_eq!(
+            backend.predict("", "ひ"),
+            [
+                ("ひみつ".to_string(), "秘密".to_string()),
+                ("ひろし".to_string(), "浩".to_string()),
+                ("ひこうき".to_string(), "飛行機".to_string()),
+            ]
+        );
     }
 
     #[test]

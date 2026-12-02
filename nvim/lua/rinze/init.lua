@@ -183,7 +183,34 @@ local function append_candidate_lines(lines, highlights, candidates)
   table.insert(highlights, { #lines - 1, 0, #page_line })
 end
 
-local function build_float_content(minibuffer, candidates, annotation)
+local function append_prediction_lines(lines, highlights, predictions)
+  local max_word_width = 0
+  for _, item in ipairs(predictions.items) do
+    max_word_width = math.max(max_word_width, vim.fn.strdisplaywidth(item[1]))
+  end
+  local selected = present(predictions.selected) and predictions.selected or nil
+  for i, item in ipairs(predictions.items) do
+    local is_selected = selected ~= nil and selected == i - 1
+    local word = item[1]
+    local note = item[3]
+    local line = word
+    local note_start = nil
+    if present(note) and note ~= '' then
+      local pad = string.rep(' ', max_word_width - vim.fn.strdisplaywidth(word) + 2)
+      local shown_note = truncate_width(note, MAX_ANNOTATION_WIDTH)
+      note_start = #word + #pad
+      line = word .. pad .. shown_note
+    end
+    table.insert(lines, line)
+    if is_selected then
+      table.insert(highlights, { #lines - 1, 0, #line, 'RinzeSelected' })
+    elseif note_start then
+      table.insert(highlights, { #lines - 1, note_start, #line, 'RinzeAnnotation' })
+    end
+  end
+end
+
+local function build_float_content(minibuffer, candidates, predictions, annotation)
   local lines = {}
   local highlights = {}
   if present(minibuffer) then
@@ -191,6 +218,8 @@ local function build_float_content(minibuffer, candidates, annotation)
   end
   if present(candidates) then
     append_candidate_lines(lines, highlights, candidates)
+  elseif present(predictions) then
+    append_prediction_lines(lines, highlights, predictions)
   elseif present(annotation) and annotation ~= '' then
     local shown_note = truncate_width(annotation, MAX_ANNOTATION_WIDTH)
     table.insert(lines, shown_note)
@@ -199,8 +228,8 @@ local function build_float_content(minibuffer, candidates, annotation)
   return lines, highlights
 end
 
-local function show_float(session, minibuffer, candidates, annotation)
-  local lines, highlights = build_float_content(minibuffer, candidates, annotation)
+local function show_float(session, minibuffer, candidates, predictions, annotation)
+  local lines, highlights = build_float_content(minibuffer, candidates, predictions, annotation)
   if #lines == 0 then
     close_float(session)
     return
@@ -213,7 +242,7 @@ local function show_float(session, minibuffer, candidates, annotation)
   for _, hl in ipairs(highlights) do
     vim.api.nvim_buf_set_extmark(session.float_buf, ns, hl[1], hl[2], {
       end_col = hl[3],
-      hl_group = 'RinzeAnnotation',
+      hl_group = hl[4] or 'RinzeAnnotation',
     })
   end
   local width = 1
@@ -233,6 +262,8 @@ local KEYS = {
   { '<Space>', 'space' },
   { '<CR>', 'enter' },
   { '<BS>', 'backspace' },
+  { '<Tab>', 'tab' },
+  { '<S-Tab>', 'shift-tab' },
   { '<C-g>', 'ctrl-g' },
   { '<C-q>', 'ctrl-q' },
   { '<C-j>', 'ctrl-j' },
@@ -375,7 +406,7 @@ end
 local function show(session, res, left_after_commit)
   session.preedit = res.preedit
   session.surface.show_preedit(session, res.preedit)
-  show_float(session, res.minibuffer, res.candidates, res.annotation)
+  show_float(session, res.minibuffer, res.candidates, res.predictions, res.annotation)
   session.surface.redraw()
   follow_mode(session, res)
   if session.blink then
@@ -699,6 +730,7 @@ function M.setup(opts)
   config = vim.tbl_extend('force', config, opts or {})
   vim.api.nvim_set_hl(0, 'RinzePreedit', { default = true, link = 'Underlined' })
   vim.api.nvim_set_hl(0, 'RinzeAnnotation', { default = true, link = 'Comment' })
+  vim.api.nvim_set_hl(0, 'RinzeSelected', { default = true, link = 'PmenuSel' })
 end
 
 function insert.attach(session)

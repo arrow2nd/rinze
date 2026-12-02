@@ -401,24 +401,26 @@ vim.keymap.set('i', screen_snapshot, function()
   table.insert(snapshots, vim.trim(table.concat(cells)))
 end)
 
-_, snaps = type_into({ '' }, 'ikore' .. suggest .. 'Asita' .. screen_snapshot .. '<Space>' .. screen_snapshot)
+-- 予測フロートが開くと headless の screenstring が行頭と重なるため、まだ履歴に無い見出しで overlay の重なりを確かめる
+_, snaps = type_into({ '' }, 'ikore' .. suggest .. 'Ame' .. screen_snapshot .. '<Space>' .. screen_snapshot)
 check(
   'カーソルの位置にほかのプラグインの overlay があっても見出しが見える',
   snaps[1],
-  'これ▽あした候補'
+  'これ▽あめ候補'
 )
 check(
   'カーソルの位置にほかのプラグインの overlay があっても候補が見える',
   snaps[2],
-  'これ▼明日候補'
+  'これ▼雨候補'
 )
 
-_, snaps = type_into({ '' }, 'ikoreAsita' .. suggest .. screen_snapshot)
-check(
-  '見出しの表示中に置かれた overlay は見出しの後ろに出る',
-  snaps[1],
-  'これ▽あした候補'
-)
+_, snaps = type_into({ '' }, 'ikoreKumo' .. suggest .. screen_snapshot)
+check('見出しの表示中に置かれた overlay は見出しの後ろに出る', snaps[1], 'これ▽くも候補')
+
+text, snaps = type_into({ '' }, 'iAsi' .. snapshot .. '<Tab>' .. snapshot .. '<CR>')
+check('見出し入力中に確定履歴から予測候補をフロートに出す', snaps[1].list, '明日')
+check('Tab で予測候補を選ぶと未確定文字列に反映される', snaps[2].preedit, '▼明日')
+check('Enter で予測候補を確定できる', text, '明日')
 
 _, snaps = type_into({ '駅で友達に' }, 'AATt' .. position_snapshot .. '<CR>')
 check('別の文脈では選び直した候補に引っぱられない', snaps[1].preedit, '▼会っt')
