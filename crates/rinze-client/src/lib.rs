@@ -16,8 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rmpv::Value;
-
 pub use left_context::{LeftContext, Origin, Surrounding, left_context};
 
 use left_context::PreeditTrail;
@@ -137,30 +135,33 @@ impl Client {
 
     /// `surrounding` は入力先が知らせたカーソルの前後の文字列。取れなければ `None` で、左文脈は空にする。
     pub fn key(&mut self, key: &str, surrounding: Option<Surrounding>) -> Result<Response, Error> {
-        let left = surrounding.map(|s| self.trail.left_context(s));
-        let left_text = left.as_ref().map_or(String::new(), |l| l.text.clone());
-        self.last_left_context = left;
-        self.call("key", vec![key.into(), left_text.into()])
+        self.last_left_context = surrounding.map(|s| self.trail.left_context(s));
+        let left_text = self
+            .last_left_context
+            .as_ref()
+            .map_or("", |l| l.text.as_str())
+            .to_string();
+        self.call("key", &[key, &left_text])
     }
 
     /// 入力途中のものを確定せずに捨てる。入力モードは変えない。
     pub fn discard(&mut self) -> Result<Response, Error> {
-        self.call("discard", vec![])
+        self.call("discard", &[])
     }
 
     /// 入力途中のものを確定せずに捨て、入力モードを `target` にする。
     pub fn discard_to(&mut self, target: Mode) -> Result<Response, Error> {
-        self.call("discard", vec![mode_name(target).into()])
+        self.call("discard", &[mode_name(target)])
     }
 
     /// 入力途中のものを表示どおりに確定する。入力モードは変えない。
     pub fn flush(&mut self) -> Result<Response, Error> {
-        self.call("flush", vec![])
+        self.call("flush", &[])
     }
 
     /// 入力途中のものを表示どおりに確定し、入力モードを `target` にする。
     pub fn switch_mode(&mut self, target: Mode) -> Result<Response, Error> {
-        self.call("flush", vec![mode_name(target).into()])
+        self.call("flush", &[mode_name(target)])
     }
 
     pub fn last_left_context(&self) -> Option<&LeftContext> {
@@ -168,7 +169,7 @@ impl Client {
     }
 
     // Delayed のときは表示を変えない。ほかの失敗では rinzed 側の入力状態が無いか失われていて、フロントエンドも未確定文字列を消す
-    fn call(&mut self, method: &str, params: Vec<Value>) -> Result<Response, Error> {
+    fn call(&mut self, method: &str, params: &[&str]) -> Result<Response, Error> {
         let result = self.exchange(method, params);
         match &result {
             Ok(response) => self.trail.displayed(&response.preedit),
@@ -178,7 +179,7 @@ impl Client {
         result
     }
 
-    fn exchange(&mut self, method: &str, params: Vec<Value>) -> Result<Response, Error> {
+    fn exchange(&mut self, method: &str, params: &[&str]) -> Result<Response, Error> {
         let connection = match &mut self.connection {
             Some(c) => c,
             None => self.connection.insert(self.service.connect()?),
@@ -195,7 +196,7 @@ impl Client {
                 }
             };
             self.service.stalled.store(false, Ordering::Relaxed);
-            for reply in replies.iter().flatten() {
+            for reply in replies.into_iter().flatten() {
                 if let Ok(late) = Response::parse(reply) {
                     self.late_commit.push_str(&late.commit);
                 }
@@ -232,13 +233,15 @@ impl Client {
             }
         };
         self.service.stalled.store(false, Ordering::Relaxed);
-        let mut response = Response::parse(&value).map_err(|e| {
+        let mut response = Response::parse(value).map_err(|e| {
             self.connection = None;
             Error::Lost(format!("rinzed の応答を読めない: {e}"))
         })?;
-        response
-            .commit
-            .insert_str(0, &std::mem::take(&mut self.late_commit));
+        if !self.late_commit.is_empty() {
+            response
+                .commit
+                .insert_str(0, &std::mem::take(&mut self.late_commit));
+        }
         Ok(response)
     }
 }

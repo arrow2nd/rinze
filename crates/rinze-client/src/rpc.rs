@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rinze_socket::frame::{FrameScanner, MAX_MESSAGE_BYTES, ScanStatus};
+use rinze_socket::msgpack as mp;
 use rmpv::Value;
 
 const MSGPACK_RPC_REQUEST: u64 = 0;
@@ -13,10 +14,12 @@ const MSGPACK_RPC_RESPONSE: u64 = 1;
 // 待ち切れなかった応答は捨てずに、次の要求の前に読む。rinzed は 1 接続の要求を順に処理するので、応答も送った順に来る
 pub(crate) struct Connection {
     stream: UnixStream,
+    send_buf: Vec<u8>,
     received: Vec<u8>,
     scanner: FrameScanner,
     next_msgid: u32,
     unanswered: VecDeque<u32>,
+    read_timeout: Option<Duration>,
 }
 
 pub(crate) enum CallError {
@@ -37,12 +40,15 @@ impl Connection {
     pub(crate) fn open(socket: &Path, timeout: Duration) -> io::Result<Self> {
         let stream = rinze_socket::connect_verified(socket)?;
         stream.set_write_timeout(Some(timeout))?;
+        stream.set_read_timeout(Some(timeout))?;
         Ok(Connection {
             stream,
+            send_buf: Vec::with_capacity(256),
             received: Vec::new(),
             scanner: FrameScanner::new(MAX_MESSAGE_BYTES),
             next_msgid: 0,
             unanswered: VecDeque::new(),
+            read_timeout: Some(timeout),
         })
     }
 
@@ -58,7 +64,7 @@ impl Connection {
         let deadline = Instant::now() + timeout;
         let mut replies = Vec::new();
         while self.has_unanswered() {
-            replies.push(self.receive(deadline)?);
+            replies.push(self.receive_until(Some(deadline), timeout)?);
         }
         Ok(replies)
     }
@@ -67,54 +73,76 @@ impl Connection {
     pub(crate) fn call(
         &mut self,
         method: &str,
-        params: Vec<Value>,
+        params: &[&str],
         timeout: Duration,
     ) -> Result<Value, CallError> {
         debug_assert!(!self.has_unanswered());
         let msgid = self.next_msgid;
         self.next_msgid = self.next_msgid.wrapping_add(1);
-        let message = Value::Array(vec![
-            MSGPACK_RPC_REQUEST.into(),
-            msgid.into(),
-            method.into(),
-            Value::Array(params),
-        ]);
-        let mut bytes = Vec::new();
-        rmpv::encode::write_value(&mut bytes, &message)
+        self.send_buf.clear();
+        encode_request(&mut self.send_buf, msgid, method, params)
             .map_err(|e| CallError::Broken(e.to_string()))?;
         // 書きかけで止まった要求のあとには続けて書けないので、書けなければ時間切れでも接続を捨てさせる
         self.stream
-            .write_all(&bytes)
+            .write_all(&self.send_buf)
             .map_err(|e| CallError::Broken(e.to_string()))?;
         self.unanswered.push_back(msgid);
-        self.receive(Instant::now() + timeout)?
+        self.receive_until(None, timeout)?
             .map_err(CallError::Rejected)
     }
 
-    fn receive(&mut self, deadline: Instant) -> Result<Result<Value, String>, CallError> {
+    fn set_read_timeout(&mut self, timeout: Duration) -> Result<(), CallError> {
+        if self.read_timeout != Some(timeout) {
+            self.stream
+                .set_read_timeout(Some(timeout))
+                .map_err(io_error)?;
+            self.read_timeout = Some(timeout);
+        }
+        Ok(())
+    }
+
+    fn receive_until(
+        &mut self,
+        mut deadline: Option<Instant>,
+        initial_timeout: Duration,
+    ) -> Result<Result<Value, String>, CallError> {
+        let mut first_read = deadline.is_none();
         loop {
             while let Some(reply) = self.take_message()? {
-                let Some([kind, id, error, result]) = reply.as_array().map(Vec::as_slice) else {
+                let Value::Array(mut elems) = reply else {
                     return Err(CallError::Broken("応答が msgpack-rpc の形でない".into()));
                 };
+                if elems.len() != 4 {
+                    return Err(CallError::Broken("応答が msgpack-rpc の形でない".into()));
+                }
                 let expected = self.unanswered.front().copied().map(u64::from);
-                if kind.as_u64() != Some(MSGPACK_RPC_RESPONSE) || id.as_u64() != expected {
+                if elems[0].as_u64() != Some(MSGPACK_RPC_RESPONSE) || elems[1].as_u64() != expected
+                {
                     continue;
                 }
                 self.unanswered.pop_front();
+                let result = elems.pop().unwrap();
+                let error = elems.pop().unwrap();
                 return Ok(if error.is_nil() {
-                    Ok(result.clone())
+                    Ok(result)
                 } else {
                     Err(error.to_string())
                 });
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(CallError::NoResponse);
+            if first_read {
+                first_read = false;
+                if initial_timeout.is_zero() {
+                    return Err(CallError::NoResponse);
+                }
+                self.set_read_timeout(initial_timeout)?;
+            } else {
+                let dl = *deadline.get_or_insert_with(|| Instant::now() + initial_timeout);
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(CallError::NoResponse);
+                }
+                self.set_read_timeout(remaining)?;
             }
-            self.stream
-                .set_read_timeout(Some(remaining))
-                .map_err(io_error)?;
             let mut chunk = [0; 4096];
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Err(CallError::Broken("rinzed が接続を閉じた".into())),
@@ -124,7 +152,11 @@ impl Connection {
                     }
                     self.received.extend_from_slice(&chunk[..n]);
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    if deadline.is_none() {
+                        deadline = Some(Instant::now() + initial_timeout);
+                    }
+                }
                 Err(e) => return Err(io_error(e)),
             }
         }
@@ -138,11 +170,26 @@ impl Connection {
                 let value = rmpv::decode::read_value(&mut &self.received[..len])
                     .map_err(|e| CallError::Broken(e.to_string()))?;
                 self.received.drain(..len);
+                if self.received.is_empty() && self.received.capacity() > 8192 {
+                    self.received.shrink_to(8192);
+                }
                 Ok(Some(value))
             }
             Err(e) => Err(CallError::Broken(e.to_string())),
         }
     }
+}
+
+fn encode_request(w: &mut impl Write, msgid: u32, method: &str, params: &[&str]) -> io::Result<()> {
+    mp::write_array_len(w, 4)?;
+    mp::write_u64(w, MSGPACK_RPC_REQUEST)?;
+    mp::write_u64(w, u64::from(msgid))?;
+    mp::write_str(w, method)?;
+    mp::write_array_len(w, params.len())?;
+    for p in params {
+        mp::write_str(w, p)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -170,10 +217,12 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let connection = Connection {
             stream: client,
+            send_buf: Vec::new(),
             received: Vec::new(),
             scanner: FrameScanner::new(MAX_MESSAGE_BYTES),
             next_msgid: 0,
             unanswered: VecDeque::new(),
+            read_timeout: None,
         };
         (connection, server)
     }
@@ -183,7 +232,7 @@ mod tests {
         let (mut connection, mut server) = pair();
         let short = Duration::from_millis(50);
         assert!(matches!(
-            connection.call("key", vec![], short),
+            connection.call("key", &[], short),
             Err(CallError::NoResponse)
         ));
         let first = request_id(&mut server);
@@ -204,7 +253,7 @@ mod tests {
             server.write_all(&reply(second, "▼感じ")).unwrap();
             server
         });
-        let answer = connection.call("key", vec![], Duration::from_secs(5));
+        let answer = connection.call("key", &[], Duration::from_secs(5));
         assert_eq!(answer.ok(), Some(Value::from("▼感じ")));
         handle.join().unwrap();
     }
@@ -218,7 +267,7 @@ mod tests {
             server.write_all(b"\xdb\x7f\xff\xff\xff").unwrap();
             server
         });
-        let result = connection.call("key", vec![], Duration::from_secs(5));
+        let result = connection.call("key", &[], Duration::from_secs(5));
         assert!(matches!(result, Err(CallError::Broken(_))));
         handle.join().unwrap();
     }

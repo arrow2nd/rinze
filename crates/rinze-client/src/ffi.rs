@@ -63,28 +63,85 @@ pub enum RinzeLeftContext {
 
 pub struct RinzeService {
     service: Arc<Service>,
-    message: CString,
+    message: Option<CString>,
 }
 
 pub struct RinzeClient {
     client: Client,
     failure: RinzeFailure,
-    message: CString,
-    left_context: CString,
+    message: Option<CString>,
+    left_context: Option<CString>,
+}
+
+struct CandidateFfi {
+    label: [c_char; 5],
+    word: Option<CString>,
+    annotation: Option<CString>,
 }
 
 pub struct RinzeResponse {
-    response: Response,
-    commit: CString,
-    preedit: CString,
-    annotation: CString,
-    candidates: Vec<(CString, CString, CString)>,
-    predictions: Vec<(CString, CString, CString)>,
-    minibuffer: Option<[CString; 3]>,
+    handled: bool,
+    passthrough: bool,
+    idle: bool,
+    mode: RinzeMode,
+    page: usize,
+    pages: usize,
+    prediction_selected: i32,
+    commit: Option<CString>,
+    preedit: Option<CString>,
+    annotation: Option<CString>,
+    candidates: Vec<CandidateFfi>,
+    predictions: Vec<(Option<CString>, Option<CString>, Option<CString>)>,
+    minibuffer: Option<[Option<CString>; 3]>,
 }
 
-fn c(s: &str) -> CString {
-    CString::new(s.replace('\0', "")).unwrap_or_default()
+fn c_str_ptr(s: &Option<CString>) -> *const c_char {
+    s.as_ref().map_or(EMPTY.as_ptr(), |cs| cs.as_ptr())
+}
+
+fn to_cstring(s: String) -> Option<CString> {
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.into_bytes();
+    if bytes.contains(&0) {
+        let filtered: Vec<u8> = bytes.into_iter().filter(|&b| b != 0).collect();
+        if filtered.is_empty() {
+            None
+        } else {
+            CString::new(filtered).ok()
+        }
+    } else {
+        CString::new(bytes).ok()
+    }
+}
+
+fn c_from_str(s: &str) -> Option<CString> {
+    if s.is_empty() {
+        return None;
+    }
+    if s.as_bytes().contains(&0) {
+        let filtered: Vec<u8> = s.bytes().filter(|&b| b != 0).collect();
+        if filtered.is_empty() {
+            None
+        } else {
+            CString::new(filtered).ok()
+        }
+    } else {
+        CString::new(s.as_bytes()).ok()
+    }
+}
+
+fn label_buf(ch: char) -> [c_char; 5] {
+    let mut buf = [0 as c_char; 5];
+    if ch == '\0' {
+        return buf;
+    }
+    let mut utf8 = [0u8; 4];
+    for (dst, &src) in buf.iter_mut().zip(ch.encode_utf8(&mut utf8).as_bytes()) {
+        *dst = src as c_char;
+    }
+    buf
 }
 
 fn guarded<T>(fallback: T, f: impl FnOnce() -> T) -> T {
@@ -121,39 +178,59 @@ impl From<RinzeMode> for Mode {
 
 impl From<Response> for RinzeResponse {
     fn from(response: Response) -> Self {
+        let idle = response.is_idle();
+        let (page, pages, candidates) = match response.candidates {
+            Some(p) => (
+                p.page,
+                p.pages,
+                p.items
+                    .into_iter()
+                    .map(|item| CandidateFfi {
+                        label: label_buf(item.label),
+                        word: to_cstring(item.word),
+                        annotation: item.annotation.and_then(to_cstring),
+                    })
+                    .collect(),
+            ),
+            None => (0, 0, Vec::new()),
+        };
+        let (prediction_selected, predictions) = match response.predictions {
+            Some(p) => (
+                p.selected.and_then(|i| i32::try_from(i).ok()).unwrap_or(-1),
+                p.items
+                    .into_iter()
+                    .map(|item| {
+                        (
+                            to_cstring(item.word),
+                            to_cstring(item.reading),
+                            item.annotation.and_then(to_cstring),
+                        )
+                    })
+                    .collect(),
+            ),
+            None => (-1, Vec::new()),
+        };
+        let minibuffer = response.minibuffer.map(|m| {
+            [
+                to_cstring(m.prompt),
+                to_cstring(m.text),
+                to_cstring(m.preedit),
+            ]
+        });
         RinzeResponse {
-            commit: c(&response.commit),
-            preedit: c(&response.preedit),
-            annotation: c(response.annotation.as_deref().unwrap_or("")),
-            candidates: response
-                .candidates
-                .iter()
-                .flat_map(|page| &page.items)
-                .map(|item| {
-                    (
-                        c(&item.label.to_string()),
-                        c(&item.word),
-                        c(item.annotation.as_deref().unwrap_or("")),
-                    )
-                })
-                .collect(),
-            predictions: response
-                .predictions
-                .iter()
-                .flat_map(|preds| &preds.items)
-                .map(|item| {
-                    (
-                        c(&item.word),
-                        c(&item.reading),
-                        c(item.annotation.as_deref().unwrap_or("")),
-                    )
-                })
-                .collect(),
-            minibuffer: response
-                .minibuffer
-                .as_ref()
-                .map(|m| [c(&m.prompt), c(&m.text), c(&m.preedit)]),
-            response,
+            handled: response.handled,
+            passthrough: response.passthrough,
+            idle,
+            mode: response.mode.into(),
+            page,
+            pages,
+            prediction_selected,
+            commit: to_cstring(response.commit),
+            preedit: to_cstring(response.preedit),
+            annotation: response.annotation.and_then(to_cstring),
+            candidates,
+            predictions,
+            minibuffer,
         }
     }
 }
@@ -173,7 +250,7 @@ pub unsafe extern "C" fn rinze_service_new(
         match Service::new(options) {
             Ok(service) => Box::into_raw(Box::new(RinzeService {
                 service,
-                message: CString::default(),
+                message: None,
             })),
             Err(_) => ptr::null_mut(),
         }
@@ -201,13 +278,13 @@ pub unsafe extern "C" fn rinze_service_poll(
             return RinzeStatus::Unavailable;
         };
         let (status, text) = match service.service.poll() {
-            Status::Ready => (RinzeStatus::Ready, String::new()),
-            Status::Starting => (RinzeStatus::Starting, Error::Starting.to_string()),
-            Status::Unavailable(reason) => (RinzeStatus::Unavailable, reason),
+            Status::Ready => (RinzeStatus::Ready, None),
+            Status::Starting => (RinzeStatus::Starting, Some(Error::Starting.to_string())),
+            Status::Unavailable(reason) => (RinzeStatus::Unavailable, Some(reason)),
         };
-        service.message = c(&text);
+        service.message = text.and_then(to_cstring);
         if !message.is_null() {
-            unsafe { *message = service.message.as_ptr() };
+            unsafe { *message = c_str_ptr(&service.message) };
         }
         status
     })
@@ -223,8 +300,8 @@ pub unsafe extern "C" fn rinze_client_new(service: *const RinzeService) -> *mut 
         Box::into_raw(Box::new(RinzeClient {
             client: Client::new(Arc::clone(&service.service)),
             failure: RinzeFailure::None,
-            message: CString::default(),
-            left_context: CString::default(),
+            message: None,
+            left_context: None,
         }))
     })
 }
@@ -239,18 +316,22 @@ pub unsafe extern "C" fn rinze_client_free(client: *mut RinzeClient) {
 }
 
 fn finish(client: &mut RinzeClient, result: Result<Response, Error>) -> *mut RinzeResponse {
-    let (failure, message) = match &result {
-        Ok(_) => (RinzeFailure::None, String::new()),
-        Err(e @ Error::Starting) => (RinzeFailure::Starting, e.to_string()),
-        Err(e @ Error::Unavailable(_)) => (RinzeFailure::Unavailable, e.to_string()),
-        Err(e @ Error::Delayed(_)) => (RinzeFailure::Delayed, e.to_string()),
-        Err(e @ Error::Lost(_)) => (RinzeFailure::Lost, e.to_string()),
-    };
-    client.failure = failure;
-    client.message = c(&message);
     match result {
-        Ok(response) => Box::into_raw(Box::new(response.into())),
-        Err(_) => ptr::null_mut(),
+        Ok(response) => {
+            client.failure = RinzeFailure::None;
+            client.message = None;
+            Box::into_raw(Box::new(response.into()))
+        }
+        Err(err) => {
+            client.failure = match &err {
+                Error::Starting => RinzeFailure::Starting,
+                Error::Unavailable(_) => RinzeFailure::Unavailable,
+                Error::Delayed(_) => RinzeFailure::Delayed,
+                Error::Lost(_) => RinzeFailure::Lost,
+            };
+            client.message = to_cstring(err.to_string());
+            ptr::null_mut()
+        }
     }
 }
 
@@ -291,8 +372,14 @@ pub unsafe extern "C" fn rinze_client_key(
         let text = client
             .client
             .last_left_context()
-            .map_or("", |l: &LeftContext| &l.text);
-        client.left_context = c(text);
+            .map_or("", |l: &LeftContext| l.text.as_str());
+        let unchanged = match &client.left_context {
+            None => text.is_empty(),
+            Some(prev) => prev.as_bytes() == text.as_bytes(),
+        };
+        if !unchanged {
+            client.left_context = c_from_str(text);
+        }
     }
     response
 }
@@ -338,7 +425,7 @@ pub unsafe extern "C" fn rinze_client_failure(
             return RinzeFailure::Lost;
         };
         if !message.is_null() {
-            unsafe { *message = client.message.as_ptr() };
+            unsafe { *message = c_str_ptr(&client.message) };
         }
         client.failure
     })
@@ -355,7 +442,7 @@ pub unsafe extern "C" fn rinze_client_left_context(
             return RinzeLeftContext::Unknown;
         };
         if !text.is_null() {
-            unsafe { *text = client.left_context.as_ptr() };
+            unsafe { *text = c_str_ptr(&client.left_context) };
         }
         match client.client.last_left_context() {
             None => RinzeLeftContext::Unknown,
@@ -394,29 +481,29 @@ fn read<T: Copy>(
 /// false なら、`commit` を確定したあと元のキーをアプリにそのまま渡す。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_handled(response: *const RinzeResponse) -> bool {
-    read(response, false, |r| r.response.handled)
+    read(response, false, |r| r.handled)
 }
 
 /// true の間 (ASCII モード) は `ctrl-j` 以外のキーを rinzed に送らずアプリに渡してよい。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_passthrough(response: *const RinzeResponse) -> bool {
-    read(response, false, |r| r.response.passthrough)
+    read(response, false, |r| r.passthrough)
 }
 
 /// 未確定文字列、候補一覧、入力欄のどれも無い。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_idle(response: *const RinzeResponse) -> bool {
-    read(response, true, |r| r.response.is_idle())
+    read(response, true, |r| r.idle)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_commit(response: *const RinzeResponse) -> *const c_char {
-    read(response, EMPTY.as_ptr(), |r| r.commit.as_ptr())
+    read(response, EMPTY.as_ptr(), |r| c_str_ptr(&r.commit))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_preedit(response: *const RinzeResponse) -> *const c_char {
-    read(response, EMPTY.as_ptr(), |r| r.preedit.as_ptr())
+    read(response, EMPTY.as_ptr(), |r| c_str_ptr(&r.preedit))
 }
 
 /// インライン変換中に表示している候補の辞書注釈。無ければ空文字列。
@@ -424,12 +511,12 @@ pub unsafe extern "C" fn rinze_response_preedit(response: *const RinzeResponse) 
 pub unsafe extern "C" fn rinze_response_annotation(
     response: *const RinzeResponse,
 ) -> *const c_char {
-    read(response, EMPTY.as_ptr(), |r| r.annotation.as_ptr())
+    read(response, EMPTY.as_ptr(), |r| c_str_ptr(&r.annotation))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_mode(response: *const RinzeResponse) -> RinzeMode {
-    read(response, RinzeMode::Hiragana, |r| r.response.mode.into())
+    read(response, RinzeMode::Hiragana, |r| r.mode)
 }
 
 /// 候補一覧を表示していなければ 0。
@@ -447,7 +534,7 @@ pub unsafe extern "C" fn rinze_response_candidate_label(
     read(response, EMPTY.as_ptr(), |r| {
         r.candidates
             .get(index)
-            .map_or(EMPTY.as_ptr(), |(label, _, _)| label.as_ptr())
+            .map_or(EMPTY.as_ptr(), |item| item.label.as_ptr())
     })
 }
 
@@ -460,7 +547,7 @@ pub unsafe extern "C" fn rinze_response_candidate_word(
     read(response, EMPTY.as_ptr(), |r| {
         r.candidates
             .get(index)
-            .map_or(EMPTY.as_ptr(), |(_, word, _)| word.as_ptr())
+            .map_or(EMPTY.as_ptr(), |item| c_str_ptr(&item.word))
     })
 }
 
@@ -473,23 +560,19 @@ pub unsafe extern "C" fn rinze_response_candidate_annotation(
     read(response, EMPTY.as_ptr(), |r| {
         r.candidates
             .get(index)
-            .map_or(EMPTY.as_ptr(), |(_, _, note)| note.as_ptr())
+            .map_or(EMPTY.as_ptr(), |item| c_str_ptr(&item.annotation))
     })
 }
 
 /// 表示中のページ (0 から)。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_page(response: *const RinzeResponse) -> usize {
-    read(response, 0, |r| {
-        r.response.candidates.as_ref().map_or(0, |c| c.page)
-    })
+    read(response, 0, |r| r.page)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_pages(response: *const RinzeResponse) -> usize {
-    read(response, 0, |r| {
-        r.response.candidates.as_ref().map_or(0, |c| c.pages)
-    })
+    read(response, 0, |r| r.pages)
 }
 
 /// 予測候補を表示していなければ 0。
@@ -507,7 +590,7 @@ pub unsafe extern "C" fn rinze_response_prediction_word(
     read(response, EMPTY.as_ptr(), |r| {
         r.predictions
             .get(index)
-            .map_or(EMPTY.as_ptr(), |(word, _, _)| word.as_ptr())
+            .map_or(EMPTY.as_ptr(), |(word, _, _)| c_str_ptr(word))
     })
 }
 
@@ -520,7 +603,7 @@ pub unsafe extern "C" fn rinze_response_prediction_reading(
     read(response, EMPTY.as_ptr(), |r| {
         r.predictions
             .get(index)
-            .map_or(EMPTY.as_ptr(), |(_, reading, _)| reading.as_ptr())
+            .map_or(EMPTY.as_ptr(), |(_, reading, _)| c_str_ptr(reading))
     })
 }
 
@@ -533,21 +616,14 @@ pub unsafe extern "C" fn rinze_response_prediction_annotation(
     read(response, EMPTY.as_ptr(), |r| {
         r.predictions
             .get(index)
-            .map_or(EMPTY.as_ptr(), |(_, _, note)| note.as_ptr())
+            .map_or(EMPTY.as_ptr(), |(_, _, note)| c_str_ptr(note))
     })
 }
 
 /// 選択中の予測候補の位置 (0 から)。未選択または予測候補が無ければ -1。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_prediction_selected(response: *const RinzeResponse) -> i32 {
-    read(response, -1, |r| {
-        r.response
-            .predictions
-            .as_ref()
-            .and_then(|p| p.selected)
-            .and_then(|i| i32::try_from(i).ok())
-            .unwrap_or(-1)
-    })
+    read(response, -1, |r| r.prediction_selected)
 }
 
 /// 辞書登録の入力欄か、辞書から消すかの問いがあれば true を返し、`prompt` `text` `preedit` を入れる。この順に並べて表示する。
@@ -564,7 +640,7 @@ pub unsafe extern "C" fn rinze_response_minibuffer(
         };
         for (out, value) in [(prompt, p), (text, t), (preedit, e)] {
             if !out.is_null() {
-                unsafe { *out = value.as_ptr() };
+                unsafe { *out = c_str_ptr(value) };
             }
         }
         true

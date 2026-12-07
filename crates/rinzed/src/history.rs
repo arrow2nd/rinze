@@ -5,7 +5,9 @@
 //! 書き込むのは rinzed だけで、書くたびにロックを取って最新の内容に記録を足すので、別の rinzed の記録を消さない。
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io;
+use std::ops::Bound;
 use std::path::PathBuf;
 
 use crate::file;
@@ -57,12 +59,7 @@ impl History {
             ));
         }
         self.rewrite(|choices| {
-            learning::record(
-                choices.entry(key.to_string()).or_default(),
-                word,
-                left_context,
-                at,
-            );
+            learning::record(entry_mut(choices, key), word, left_context, at);
         })
     }
 
@@ -90,13 +87,7 @@ impl History {
             return Ok(());
         }
         self.rewrite(|choices| {
-            learning::record_with_kind(
-                choices.entry(key.to_string()).or_default(),
-                word,
-                left_context,
-                at,
-                false,
-            );
+            learning::record_with_kind(entry_mut(choices, key), word, left_context, at, false);
         })
     }
 
@@ -109,7 +100,7 @@ impl History {
         let mut ranked: Vec<(usize, u64, &str, &str)> = Vec::new();
         for (key, list) in self
             .choices
-            .range(prefix.to_string()..)
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
             .take_while(|(k, _)| k.starts_with(prefix))
         {
             if key.ends_with(|c: char| c.is_ascii_lowercase()) {
@@ -157,16 +148,28 @@ impl History {
         match &self.storage {
             Storage::Memory => edit(&mut self.choices),
             Storage::File(path) => {
-                let text = file::rewrite(path, |latest| {
+                let mut updated = None;
+                file::rewrite(path, |latest| {
                     let mut choices = parse(latest);
                     edit(&mut choices);
-                    Ok(format(&choices))
+                    let text = format(&choices);
+                    updated = Some(choices);
+                    Ok(text)
                 })?;
-                self.choices = parse(&text);
+                if let Some(choices) = updated {
+                    self.choices = choices;
+                }
             }
         }
         Ok(())
     }
+}
+
+fn entry_mut<'a>(choices: &'a mut Choices, key: &str) -> &'a mut Vec<Choice> {
+    if !choices.contains_key(key) {
+        choices.insert(key.to_string(), Vec::new());
+    }
+    choices.get_mut(key).unwrap()
 }
 
 fn parse(text: &str) -> Choices {
@@ -189,7 +192,7 @@ fn parse(text: &str) -> Choices {
             Some(_) => continue,
         };
         learning::record_with_kind(
-            choices.entry(key.to_string()).or_default(),
+            entry_mut(&mut choices, key),
             word,
             context.unwrap_or(""),
             last,
@@ -200,7 +203,9 @@ fn parse(text: &str) -> Choices {
 }
 
 fn format(choices: &Choices) -> String {
-    let mut text = HEADER.to_string();
+    let estimated_lines: usize = choices.values().map(Vec::len).sum();
+    let mut text = String::with_capacity(HEADER.len() + estimated_lines * 40);
+    text.push_str(HEADER);
     for (key, words) in choices {
         for Choice {
             word,
@@ -210,11 +215,11 @@ fn format(choices: &Choices) -> String {
         } in words
         {
             if !learned {
-                text.push_str(&format!("{key}\t{word}\t{last}\t{context}\tpredict\n"));
+                let _ = writeln!(text, "{key}\t{word}\t{last}\t{context}\tpredict");
             } else if context.is_empty() {
-                text.push_str(&format!("{key}\t{word}\t{last}\n"));
+                let _ = writeln!(text, "{key}\t{word}\t{last}");
             } else {
-                text.push_str(&format!("{key}\t{word}\t{last}\t{context}\n"));
+                let _ = writeln!(text, "{key}\t{word}\t{last}\t{context}");
             }
         }
     }

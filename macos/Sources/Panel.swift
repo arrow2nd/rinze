@@ -1,6 +1,6 @@
 import Cocoa
 
-struct PanelLine {
+struct PanelLine: Equatable {
     let text: String
     let note: String?
     let secondary: Bool
@@ -20,10 +20,33 @@ final class Panel {
 
     private let window: NSPanel
     private let label = NSTextField(wrappingLabelWithString: "")
+    private let primaryAttrs: [NSAttributedString.Key: Any]
+    private let secondaryAttrs: [NSAttributedString.Key: Any]
+    private let selectedAttrs: [NSAttributedString.Key: Any]
+    private let newlineAttr: NSAttributedString
     private weak var owner: AnyObject?
     private var lastCursor: NSRect?
+    private var lastLines: [PanelLine] = []
+    private var lastSize: NSSize = .zero
+    private var lastFrame: NSRect = .zero
 
     private init() {
+        let font = NSFont.systemFont(ofSize: 14)
+        primaryAttrs = [
+            .font: font,
+            .foregroundColor: NSColor.labelColor,
+        ]
+        secondaryAttrs = [
+            .font: font,
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        selectedAttrs = [
+            .font: font,
+            .foregroundColor: NSColor.selectedControlTextColor,
+            .backgroundColor: NSColor.selectedContentBackgroundColor,
+        ]
+        newlineAttr = NSAttributedString(string: "\n", attributes: primaryAttrs)
+
         window = NSPanel(
             contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
             defer: true)
@@ -39,7 +62,8 @@ final class Panel {
         background.state = .active
         background.wantsLayer = true
         background.layer?.cornerRadius = 6
-        label.font = .systemFont(ofSize: 14)
+        label.font = font
+        label.preferredMaxLayoutWidth = 480
         label.translatesAutoresizingMaskIntoConstraints = false
         background.addSubview(label)
         NSLayoutConstraint.activate([
@@ -60,37 +84,28 @@ final class Panel {
         self.owner = owner
         let cursor = cursor ?? lastCursor ?? NSRect(origin: NSEvent.mouseLocation, size: .zero)
         lastCursor = cursor
-        let font = NSFont.systemFont(ofSize: 14)
-        let primaryAttrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: NSColor.labelColor,
-        ]
-        let secondaryAttrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: NSColor.secondaryLabelColor,
-        ]
-        let selectedAttrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: NSColor.selectedControlTextColor,
-            .backgroundColor: NSColor.selectedContentBackgroundColor,
-        ]
-        let attributed = NSMutableAttributedString()
-        for (index, line) in lines.enumerated() {
-            if index > 0 {
-                attributed.append(NSAttributedString(string: "\n", attributes: primaryAttrs))
+        if lines != lastLines {
+            let attributed = NSMutableAttributedString()
+            for (index, line) in lines.enumerated() {
+                if index > 0 {
+                    attributed.append(newlineAttr)
+                }
+                let baseAttrs =
+                    line.selected
+                    ? selectedAttrs : (line.secondary ? secondaryAttrs : primaryAttrs)
+                let noteAttrs = line.selected ? selectedAttrs : secondaryAttrs
+                attributed.append(NSAttributedString(string: line.text, attributes: baseAttrs))
+                if let note = line.note, !note.isEmpty {
+                    attributed.append(
+                        NSAttributedString(string: "  \(note)", attributes: noteAttrs))
+                }
             }
-            let baseAttrs = line.selected ? selectedAttrs : (line.secondary ? secondaryAttrs : primaryAttrs)
-            let noteAttrs = line.selected ? selectedAttrs : secondaryAttrs
-            attributed.append(NSAttributedString(string: line.text, attributes: baseAttrs))
-            if let note = line.note, !note.isEmpty {
-                attributed.append(
-                    NSAttributedString(string: "  \(note)", attributes: noteAttrs))
-            }
+            label.attributedStringValue = attributed
+            let text = label.intrinsicContentSize
+            lastSize = NSSize(width: text.width + 16, height: text.height + 12)
+            lastLines = lines
         }
-        label.attributedStringValue = attributed
-        label.preferredMaxLayoutWidth = 480
-        let text = label.intrinsicContentSize
-        let size = NSSize(width: text.width + 16, height: text.height + 12)
+        let size = lastSize
         var origin = NSPoint(x: cursor.minX, y: cursor.minY - size.height - 4)
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor.origin) }) {
             let visible = screen.visibleFrame
@@ -99,8 +114,14 @@ final class Panel {
             }
             origin.x = min(origin.x, visible.maxX - size.width)
         }
-        window.setFrame(NSRect(origin: origin, size: size), display: true)
-        window.orderFront(nil)
+        let frame = NSRect(origin: origin, size: size)
+        if frame != lastFrame {
+            window.setFrame(frame, display: true)
+            lastFrame = frame
+        }
+        if !window.isVisible {
+            window.orderFront(nil)
+        }
     }
 
     /// パネルは入力欄どうしで共有する。ほかの入力欄が出したものは消さない
@@ -110,6 +131,8 @@ final class Panel {
         }
         self.owner = nil
         lastCursor = nil
+        lastLines = []
+        lastFrame = .zero
         window.orderOut(nil)
     }
 }

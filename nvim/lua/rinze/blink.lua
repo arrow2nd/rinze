@@ -147,15 +147,26 @@ function M.detach()
   hooks = nil
 end
 
+local function clear_midashi(cmp)
+  if not midashi then
+    return
+  end
+  midashi = nil
+  if cmp then
+    cmp.hide()
+    align_menu_to_cursor(false)
+  end
+end
+
 function M.update(res, left_after_commit)
   local reading = res and res.reading
+  local has_reading = reading ~= nil and reading ~= vim.NIL
+  if not has_reading and not midashi then
+    return
+  end
   local cmp = blink()
-  if not cmp or reading == nil or reading == vim.NIL then
-    if midashi then
-      midashi = nil
-      cmp.hide()
-      align_menu_to_cursor(false)
-    end
+  if not cmp or not has_reading then
+    clear_midashi(cmp)
     return
   end
   local predictions = res.predictions ~= vim.NIL and res.predictions or nil
@@ -212,22 +223,25 @@ local function parse_entry(entry)
   return entry[1], note
 end
 
-local function make_item(entry, index, total, ctx, version)
+local function make_item(entry, index, total, kind, keyword, line, col, version)
   local word, note = parse_entry(entry)
-  local function cursor()
-    return { line = ctx.cursor[1] - 1, character = ctx.cursor[2] }
-  end
   local item = {
     label = word,
-    kind = require('blink.cmp.types').CompletionItemKind.Text,
+    kind = kind,
     -- メニューの絞り込みはカーソル前のバッファの文字 (キーワード) で行われ、見出しは virt_text で含まれないので、
     -- どの項目もキーワードに一致させて残す
-    filterText = ctx.get_keyword(),
+    filterText = keyword,
     -- 並びは rinzed が返した順にする。sortText だけでは受け入れ履歴 (frecency) で入れ替わる
     sortText = string.format('%04d', index),
     score_offset = (total - index) * 100,
     -- start と end を同じ表にすると、blink.cmp が仮挿入を取り消す範囲を求めるときに両方が書き換わる
-    textEdit = { newText = word, range = { start = cursor(), ['end'] = cursor() } },
+    textEdit = {
+      newText = word,
+      range = {
+        start = { line = line, character = col },
+        ['end'] = { line = line, character = col },
+      },
+    },
     data = { word = word, version = version },
   }
   if note then
@@ -271,8 +285,13 @@ function source:get_completions(ctx, callback)
     end
     local items = {}
     local list = merge_entries(asked, words)
+    local kind = require('blink.cmp.types').CompletionItemKind.Text
+    local keyword = ctx.get_keyword()
+    local line = ctx.cursor[1] - 1
+    local col = ctx.cursor[2]
+    local total = #list
     for i, entry in ipairs(list) do
-      items[i] = make_item(entry, i, #list, ctx, asked.version)
+      items[i] = make_item(entry, i, total, kind, keyword, line, col, asked.version)
     end
     callback({ items = items, is_incomplete_forward = true, is_incomplete_backward = true })
   end)

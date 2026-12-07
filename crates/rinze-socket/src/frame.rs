@@ -53,17 +53,21 @@ pub struct FrameScanner {
     max_bytes: usize,
     pos: usize,
     skip: usize,
-    stack: Vec<usize>,
+    stack: [usize; MAX_NESTING_DEPTH],
+    depth: usize,
     total_remaining: usize,
 }
 
 impl FrameScanner {
     pub fn new(max_bytes: usize) -> Self {
+        let mut stack = [0; MAX_NESTING_DEPTH];
+        stack[0] = 1;
         Self {
             max_bytes,
             pos: 0,
             skip: 0,
-            stack: vec![1],
+            stack,
+            depth: 1,
             total_remaining: 1,
         }
     }
@@ -71,8 +75,8 @@ impl FrameScanner {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.skip = 0;
-        self.stack.clear();
-        self.stack.push(1);
+        self.stack[0] = 1;
+        self.depth = 1;
         self.total_remaining = 1;
     }
 
@@ -88,7 +92,7 @@ impl FrameScanner {
                     return Ok(ScanStatus::NeedMore);
                 }
                 self.pop_finished();
-                if self.stack.is_empty() {
+                if self.depth == 0 {
                     let len = self.pos;
                     self.reset();
                     return Ok(ScanStatus::Complete(len));
@@ -103,7 +107,7 @@ impl FrameScanner {
             self.apply(token)?;
             if self.skip == 0 {
                 self.pop_finished();
-                if self.stack.is_empty() {
+                if self.depth == 0 {
                     let len = self.pos;
                     self.reset();
                     return Ok(ScanStatus::Complete(len));
@@ -113,8 +117,8 @@ impl FrameScanner {
     }
 
     fn apply(&mut self, token: Token) -> Result<(), FrameError> {
-        if let Some(top) = self.stack.last_mut() {
-            *top -= 1;
+        if self.depth > 0 {
+            self.stack[self.depth - 1] -= 1;
             self.total_remaining -= 1;
         }
         match token {
@@ -126,11 +130,12 @@ impl FrameScanner {
             Token::Container { header, items } => {
                 self.pos += header;
                 if items > 0 {
-                    if self.stack.len() >= MAX_NESTING_DEPTH {
+                    if self.depth >= MAX_NESTING_DEPTH {
                         return Err(FrameError::TooDeep);
                     }
                     self.check_budget(items)?;
-                    self.stack.push(items);
+                    self.stack[self.depth] = items;
+                    self.depth += 1;
                     self.total_remaining += items;
                 } else {
                     self.check_budget(0)?;
@@ -153,8 +158,8 @@ impl FrameScanner {
     }
 
     fn pop_finished(&mut self) {
-        while self.stack.last() == Some(&0) {
-            self.stack.pop();
+        while self.depth > 0 && self.stack[self.depth - 1] == 0 {
+            self.depth -= 1;
         }
     }
 }

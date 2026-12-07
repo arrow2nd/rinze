@@ -6,11 +6,21 @@ private let leftContextWindow = 80
 private let startupPollInterval: TimeInterval = 0.1
 private let modeFlashInterval: TimeInterval = 1
 
+private let preeditAttributes: [NSAttributedString.Key: Any] = [
+    .underlineStyle: NSUnderlineStyle.single.rawValue,
+    .markedClauseSegment: 0,
+]
+
 /// 入力欄 1 つぶんの rinzed の接続。表示は最後の応答をそのまま写し、入力の状態は rinzed だけが持つ。
 @objc(RinzeInputController)
 final class RinzeInputController: IMKInputController {
     private var connection: OpaquePointer?
     private var shown: OpaquePointer?
+    private var mode: RinzeMode?
+    private var passthrough = false
+    private var idle = true
+    private var showsCandidates = false
+    private var cachedApp: String?
     private var notice = ""
     private var diagnosis = ""
     private var modeFlash = ""
@@ -22,6 +32,7 @@ final class RinzeInputController: IMKInputController {
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
         connection = rinze_client_new(Service.shared.handle)
+        cachedApp = client()?.bundleIdentifier()
     }
 
     deinit {
@@ -31,11 +42,18 @@ final class RinzeInputController: IMKInputController {
         rinze_client_free(connection)
     }
 
-    private var mode: RinzeMode? { shown.map { rinze_response_mode($0) } }
-    private var passthrough: Bool { shown.map { rinze_response_passthrough($0) } ?? false }
-    private var idle: Bool { shown.map { rinze_response_idle($0) } ?? true }
-    private var showsCandidates: Bool {
-        shown.map { rinze_response_candidate_count($0) > 0 } ?? false
+    private func updateCachedState() {
+        guard let shown else {
+            mode = nil
+            passthrough = false
+            idle = true
+            showsCandidates = false
+            return
+        }
+        mode = rinze_response_mode(shown)
+        passthrough = rinze_response_passthrough(shown)
+        idle = rinze_response_idle(shown)
+        showsCandidates = rinze_response_candidate_count(shown) > 0
     }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
@@ -70,6 +88,7 @@ final class RinzeInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         active = true
+        cachedApp = client()?.bundleIdentifier()
         if shown == nil {
             apply(rinze_client_discard_to(connection, RINZE_MODE_ASCII), announce: false)
         } else {
@@ -117,7 +136,14 @@ final class RinzeInputController: IMKInputController {
         render()
     }
 
-    private var app: String? { client()?.bundleIdentifier() }
+    private var app: String? {
+        if let cachedApp {
+            return cachedApp
+        }
+        let id = client()?.bundleIdentifier()
+        cachedApp = id
+        return id
+    }
 
     private func press(_ key: String) -> Bool {
         let surrounding = Service.shared.debug || !passthrough ? leftSurrounding() : nil
@@ -175,14 +201,16 @@ final class RinzeInputController: IMKInputController {
             }
             rinze_response_free(shown)
             shown = nil
+            updateCachedState()
             render()
             if failure == RINZE_FAILURE_STARTING {
                 watchStartup()
             }
             return false
         }
-        let commit = String(cString: rinze_response_commit(response))
-        if !commit.isEmpty {
+        let commitPtr = rinze_response_commit(response)!
+        if commitPtr.pointee != 0 {
+            let commit = String(cString: commitPtr)
             client()?.insertText(commit, replacementRange: NSRange(location: NSNotFound, length: 0))
             marked = false
         }
@@ -190,6 +218,7 @@ final class RinzeInputController: IMKInputController {
         let handled = rinze_response_handled(response)
         rinze_response_free(shown)
         shown = response
+        updateCachedState()
         notice = ""
         if announce, let before, let after = mode, before != after {
             flash(modeLabel(after))
@@ -202,14 +231,14 @@ final class RinzeInputController: IMKInputController {
         guard let client = client() else {
             return
         }
-        let preedit = shown.map { String(cString: rinze_response_preedit($0)) } ?? ""
+        let preedit: String
+        if let shown, let ptr = rinze_response_preedit(shown), ptr.pointee != 0 {
+            preedit = String(cString: ptr)
+        } else {
+            preedit = ""
+        }
         if !preedit.isEmpty || marked {
-            let text = NSAttributedString(
-                string: preedit,
-                attributes: [
-                    .underlineStyle: NSUnderlineStyle.single.rawValue,
-                    .markedClauseSegment: 0,
-                ])
+            let text = NSAttributedString(string: preedit, attributes: preeditAttributes)
             client.setMarkedText(
                 text, selectionRange: NSRange(location: preedit.utf16.count, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -276,7 +305,11 @@ final class RinzeInputController: IMKInputController {
         if Service.shared.debug && !diagnosis.isEmpty {
             lines.append(PanelLine(diagnosis, secondary: true))
         }
-        Panel.shared.show(lines: lines, below: cursorRect(client), owner: self)
+        if lines.isEmpty {
+            Panel.shared.hide(owner: self)
+        } else {
+            Panel.shared.show(lines: lines, below: cursorRect(client), owner: self)
+        }
     }
 
     /// カーソルの画面上の位置。未確定文字列が無いときは選択範囲から取り、どちらも取れなければ nil。

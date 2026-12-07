@@ -142,34 +142,48 @@ local function present(v)
 end
 
 local function truncate_width(text, max_width)
-  if vim.fn.strdisplaywidth(text) <= max_width then
+  if vim.api.nvim_strwidth(text) <= max_width then
     return text
   end
-  local out = ''
   local width = 0
-  local total = vim.fn.strchars(text)
-  for i = 0, total - 1 do
-    local ch = vim.fn.strcharpart(text, i, 1)
-    local w = vim.fn.strdisplaywidth(ch)
+  local i = 1
+  local len = #text
+  local cut = 0
+  while i <= len do
+    local b = text:byte(i)
+    local step = b < 0x80 and 1 or (b < 0xe0 and 2 or (b < 0xf0 and 3 or 4))
+    local next_i = math.min(i + step, len + 1)
+    local w = vim.api.nvim_strwidth(text:sub(i, next_i - 1))
     if width + w > max_width - 1 then
       break
     end
-    out = out .. ch
     width = width + w
+    cut = next_i - 1
+    i = next_i
   end
-  return out .. '…'
+  return text:sub(1, cut) .. '…'
+end
+
+local function measure_widths(items, index)
+  local max_width = 0
+  local widths = {}
+  for i, item in ipairs(items) do
+    local w = vim.api.nvim_strwidth(item[index])
+    widths[i] = w
+    if w > max_width then
+      max_width = w
+    end
+  end
+  return widths, max_width
 end
 
 local function append_candidate_lines(lines, highlights, candidates)
-  local max_word_width = 0
-  for _, item in ipairs(candidates.items) do
-    max_word_width = math.max(max_word_width, vim.fn.strdisplaywidth(item[2]))
-  end
-  for _, item in ipairs(candidates.items) do
+  local widths, max_word_width = measure_widths(candidates.items, 2)
+  for i, item in ipairs(candidates.items) do
     local prefix = item[1] .. ': ' .. item[2]
     local note = item[3]
     if present(note) and note ~= '' then
-      local pad = string.rep(' ', max_word_width - vim.fn.strdisplaywidth(item[2]) + 2)
+      local pad = string.rep(' ', max_word_width - widths[i] + 2)
       local shown_note = truncate_width(note, MAX_ANNOTATION_WIDTH)
       local line = prefix .. pad .. shown_note
       table.insert(lines, line)
@@ -184,10 +198,7 @@ local function append_candidate_lines(lines, highlights, candidates)
 end
 
 local function append_prediction_lines(lines, highlights, predictions)
-  local max_word_width = 0
-  for _, item in ipairs(predictions.items) do
-    max_word_width = math.max(max_word_width, vim.fn.strdisplaywidth(item[1]))
-  end
+  local widths, max_word_width = measure_widths(predictions.items, 1)
   local selected = present(predictions.selected) and predictions.selected or nil
   for i, item in ipairs(predictions.items) do
     local is_selected = selected ~= nil and selected == i - 1
@@ -196,7 +207,7 @@ local function append_prediction_lines(lines, highlights, predictions)
     local line = word
     local note_start = nil
     if present(note) and note ~= '' then
-      local pad = string.rep(' ', max_word_width - vim.fn.strdisplaywidth(word) + 2)
+      local pad = string.rep(' ', max_word_width - widths[i] + 2)
       local shown_note = truncate_width(note, MAX_ANNOTATION_WIDTH)
       note_start = #word + #pad
       line = word .. pad .. shown_note
@@ -208,6 +219,13 @@ local function append_prediction_lines(lines, highlights, predictions)
       table.insert(highlights, { #lines - 1, note_start, #line, 'RinzeAnnotation' })
     end
   end
+end
+
+local function has_float_content(minibuffer, candidates, predictions, annotation)
+  return present(minibuffer)
+    or present(candidates)
+    or present(predictions)
+    or (present(annotation) and annotation ~= '')
 end
 
 local function build_float_content(minibuffer, candidates, predictions, annotation)
@@ -229,6 +247,10 @@ local function build_float_content(minibuffer, candidates, predictions, annotati
 end
 
 local function show_float(session, minibuffer, candidates, predictions, annotation)
+  if not has_float_content(minibuffer, candidates, predictions, annotation) then
+    close_float(session)
+    return
+  end
   local lines, highlights = build_float_content(minibuffer, candidates, predictions, annotation)
   if #lines == 0 then
     close_float(session)
@@ -247,7 +269,7 @@ local function show_float(session, minibuffer, candidates, predictions, annotati
   end
   local width = 1
   for _, line in ipairs(lines) do
-    width = math.max(width, vim.fn.strdisplaywidth(line))
+    width = math.max(width, vim.api.nvim_strwidth(line))
   end
   local opts = session.surface.float_config(width, #lines)
   if session.float_win and vim.api.nvim_win_is_valid(session.float_win) then
@@ -317,7 +339,7 @@ local function keymap_lookup(mode)
   end
 end
 
-local function take(surface, buf, key, find)
+local function take(surface, buf, key, find, opts)
   local mode = surface.map_mode
   local scope = buf
   local original = find(buf, key)
@@ -325,7 +347,6 @@ local function take(surface, buf, key, find)
     scope = nil
     original = find(nil, key)
   end
-  local opts = { noremap = true, nowait = true, silent = surface.silent_keys, desc = OWN_DESC }
   if scope then
     vim.api.nvim_buf_set_keymap(scope, mode, key.lhs, key.rhs, opts)
   else
@@ -364,30 +385,47 @@ local function release(session, index, find)
   end
 end
 
+local function key_opts(surface)
+  if not surface._key_opts then
+    surface._key_opts = { noremap = true, nowait = true, silent = surface.silent_keys, desc = OWN_DESC }
+  end
+  return surface._key_opts
+end
+
+local function key_wanted(session, key)
+  local delegated_to_blink = session.blink and (key.name == 'tab' or key.name == 'shift-tab')
+  return key.name == KAKUTEI or (not session.passthrough and not delegated_to_blink)
+end
+
 local function sync(session) -- luacheck: ignore 561
   local mode = session.surface.map_mode
   local buf = vim.api.nvim_get_current_buf()
   local active = session.enabled and session.surface.accepts_keys()
   -- 割り当ての置き直しが途中で失敗しても blink.cmp の補完を止めたまま残さないよう、割り当てより先に知らせる
   session.surface.follow_keys_taken(session, active and not session.passthrough)
+  local find = nil
+  local function lookup(scope, key)
+    if not find then
+      find = keymap_lookup(mode)
+    end
+    return find(scope, key)
+  end
   if session.held and (session.held.buf ~= buf or not active) then
-    local find = keymap_lookup(mode)
     for index in pairs(session.held.keys) do
-      release(session, index, find)
+      release(session, index, lookup)
     end
     session.held = nil
   end
   if active then
     session.held = session.held or { buf = buf, keys = {} }
     local held = session.held
-    local find = keymap_lookup(mode)
+    local opts = key_opts(session.surface)
     for _, key in ipairs(session.keys) do
-      local delegated_to_blink = session.blink and (key.name == 'tab' or key.name == 'shift-tab')
-      local wanted = key.name == KAKUTEI or (not session.passthrough and not delegated_to_blink)
+      local wanted = key_wanted(session, key)
       if wanted and not held.keys[key.index] then
-        held.keys[key.index] = take(session.surface, buf, key, find)
+        held.keys[key.index] = take(session.surface, buf, key, lookup, opts)
       elseif not wanted and held.keys[key.index] then
-        release(session, key.index, find)
+        release(session, key.index, lookup)
       end
     end
   end
@@ -419,11 +457,17 @@ end
 local function pass_through(session, key, commit)
   local mode = session.surface.map_mode
   local taken = session.held and session.held.keys[key.index]
-  local find = keymap_lookup(mode)
-  local original = taken and not taken.aside and (taken.original or (taken.buf and find(nil, key)))
+  local find = nil
+  local function lookup(scope, k)
+    if not find then
+      find = keymap_lookup(mode)
+    end
+    return find(scope, k)
+  end
+  local original = taken and not taken.aside and (taken.original or (taken.buf and lookup(nil, key)))
   if original then
     taken.aside = true
-    restore(mode, key, taken, find)
+    restore(mode, key, taken, lookup)
     vim.api.nvim_feedkeys(
       vim.keycode(string.format("<Cmd>lua require('rinze')._resume('%s', %d)<CR>", session.surface_id, key.index)),
       'ni',
@@ -475,12 +519,23 @@ end
 
 function insert.left_context()
   local col = vim.api.nvim_win_get_cursor(0)[2]
-  local before = vim.api.nvim_get_current_line():sub(1, col)
-  local chars = vim.fn.strchars(before)
-  if chars > MAX_LEFT_CONTEXT_CHARS then
-    return vim.fn.strcharpart(before, chars - MAX_LEFT_CONTEXT_CHARS)
+  if col == 0 then
+    return ''
   end
-  return before
+  local line = vim.api.nvim_get_current_line()
+  local i = math.min(col, #line)
+  local chars = 0
+  while i >= 1 do
+    local b = line:byte(i)
+    if b < 0x80 or b >= 0xc0 then
+      chars = chars + 1
+      if chars == MAX_LEFT_CONTEXT_CHARS then
+        return line:sub(i, col)
+      end
+    end
+    i = i - 1
+  end
+  return line:sub(1, col)
 end
 
 local function in_range(b, lo, hi)
@@ -515,16 +570,30 @@ end
 
 -- 不正な UTF-8 バイト列 (生の 0x80 K_SPECIAL など) と NUL バイトを除く
 local function sanitize_utf8(text)
-  local out = {}
+  local n = #text
   local i = 1
-  while i <= #text do
+  local seg_start = 1
+  local out = nil
+  while i <= n do
     local len = utf8_len(text, i)
     if len > 0 then
-      out[#out + 1] = text:sub(i, i + len - 1)
       i = i + len
     else
+      if not out then
+        out = {}
+      end
+      if i > seg_start then
+        out[#out + 1] = text:sub(seg_start, i - 1)
+      end
       i = i + 1
+      seg_start = i
     end
+  end
+  if not out then
+    return text
+  end
+  if seg_start <= n then
+    out[#out + 1] = text:sub(seg_start, n)
   end
   return table.concat(out)
 end
@@ -532,6 +601,9 @@ end
 -- 確定文字列は打鍵として先読みに入れる。API で書き込むと `.` で繰り返せず、undo も打鍵と別の単位になる。
 -- 'i' で先読み中のキーより前に差し込むので、後に入れるものから先に送る
 function insert.insert(_, commit)
+  if commit == '' then
+    return
+  end
   local safe = sanitize_utf8(commit)
   if safe ~= '' then
     -- 制御文字は CTRL-V を前に置き、打鍵として働かせず文字として入れる
@@ -580,24 +652,35 @@ function insert.cursor_left_preedit(session)
 end
 
 function insert.show_preedit(session, preedit)
-  if session.anchor and vim.api.nvim_buf_is_valid(session.anchor.buf) then
-    vim.api.nvim_buf_clear_namespace(session.anchor.buf, ns, 0, -1)
+  if preedit == '' then
+    if session.anchor and vim.api.nvim_buf_is_valid(session.anchor.buf) then
+      vim.api.nvim_buf_clear_namespace(session.anchor.buf, ns, 0, -1)
+    end
+    session.anchor = nil
+    return
   end
-  session.anchor = nil
-  if preedit ~= '' then
-    local row, col = unpack(vim.api.nvim_win_get_cursor(0))
-    -- 右 gravity の印は、このあと先読みから入る確定文字列に押されて、その後ろへ動く。
-    -- Neovim は同じ位置の overlay の仮想テキストを、priority が低い (同じなら先に置かれた) inline の仮想テキストの
-    -- 後ろに描き、それ以外の inline の仮想テキストには上から重ねる。llama.vim などがカーソルの位置に先に置いた
-    -- overlay に隠されないよう、priority を最低にする
-    local mark = vim.api.nvim_buf_set_extmark(0, ns, row - 1, col, {
-      virt_text = { { preedit, 'RinzePreedit' } },
-      virt_text_pos = 'inline',
-      right_gravity = true,
-      priority = 0,
-    })
-    session.anchor = { buf = vim.api.nvim_get_current_buf(), mark = mark }
+  local buf = vim.api.nvim_get_current_buf()
+  local mark_id = nil
+  if session.anchor then
+    if session.anchor.buf == buf then
+      mark_id = session.anchor.mark
+    elseif vim.api.nvim_buf_is_valid(session.anchor.buf) then
+      vim.api.nvim_buf_clear_namespace(session.anchor.buf, ns, 0, -1)
+    end
   end
+  local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+  -- 右 gravity の印は、このあと先読みから入る確定文字列に押されて、その後ろへ動く。
+  -- Neovim は同じ位置の overlay の仮想テキストを、priority が低い (同じなら先に置かれた) inline の仮想テキストの
+  -- 後ろに描き、それ以外の inline の仮想テキストには上から重ねる。llama.vim などがカーソルの位置に先に置いた
+  -- overlay に隠されないよう、priority を最低にする
+  local mark = vim.api.nvim_buf_set_extmark(buf, ns, row - 1, col, {
+    id = mark_id,
+    virt_text = { { preedit, 'RinzePreedit' } },
+    virt_text_pos = 'inline',
+    right_gravity = true,
+    priority = 0,
+  })
+  session.anchor = { buf = buf, mark = mark }
 end
 
 function insert.redraw() end
@@ -719,11 +802,24 @@ function M._press(surface_id, index)
   end
 end
 
+local function retake_key(session, buf, index)
+  local key = session.keys[index]
+  if key and key_wanted(session, key) and not session.held.keys[index] then
+    local find = keymap_lookup(session.surface.map_mode)
+    session.held.keys[index] = take(session.surface, buf, key, find, key_opts(session.surface))
+  end
+end
+
 function M._resume(surface_id, index)
   local session = sessions[surface_id]
   local taken = session.held and session.held.keys[index]
   if taken and taken.aside then
     session.held.keys[index] = nil
+  end
+  local buf = vim.api.nvim_get_current_buf()
+  if session.enabled and session.surface.accepts_keys() and session.held and session.held.buf == buf then
+    retake_key(session, buf, index)
+    return
   end
   sync(session)
 end

@@ -6,7 +6,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use rinze_zenz::{Model, Zenz};
@@ -304,7 +304,7 @@ fn start(args: Args) -> Result<AnotherRinzedServes, Box<dyn std::error::Error>> 
             let history = History::open(path.clone())
                 .map_err(|e| format!("学習の履歴 {} を読めない: {e}", path.display()))?;
             (
-                Learning::On(Mutex::new(history)),
+                Learning::On(RwLock::new(history)),
                 format!("学習の履歴 {}", path.display()),
             )
         }

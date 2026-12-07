@@ -1,3 +1,4 @@
+#[derive(Clone, Copy)]
 struct Rule {
     input: &'static str,
     output: &'static str,
@@ -16,8 +17,36 @@ const fn emit_keep(input: &'static str, output: &'static str, pending: &'static 
     }
 }
 
+const fn str_less(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut i = 0;
+    while i < ab.len() && i < bb.len() {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i];
+        }
+        i += 1;
+    }
+    ab.len() < bb.len()
+}
+
+const fn sort_rules<const N: usize>(mut rules: [Rule; N]) -> [Rule; N] {
+    let mut i = 1;
+    while i < N {
+        let cur = rules[i];
+        let mut j = i;
+        while j > 0 && str_less(cur.input, rules[j - 1].input) {
+            rules[j] = rules[j - 1];
+            j -= 1;
+        }
+        rules[j] = cur;
+        i += 1;
+    }
+    rules
+}
+
 #[rustfmt::skip]
-const RULES: &[Rule] = &[
+const RULES: &[Rule] = &sort_rules([
     emit("a", "あ"), emit("i", "い"), emit("u", "う"), emit("e", "え"), emit("o", "お"),
     emit("ka", "か"), emit("ki", "き"), emit("ku", "く"), emit("ke", "け"), emit("ko", "こ"),
     emit("sa", "さ"), emit("si", "し"), emit("su", "す"), emit("se", "せ"), emit("so", "そ"),
@@ -70,48 +99,72 @@ const RULES: &[Rule] = &[
     emit("z0", "○"), emit("z:", "゜"), emit("z;", "゛"), emit("z@", "◎"), emit("z[", "『"), emit("z]", "』"),
     emit("z{", "【"), emit("z}", "】"), emit("z(", "（"), emit("z)", "）"),
     emit("zh", "←"), emit("zj", "↓"), emit("zk", "↑"), emit("zl", "→"), emit("zL", "⇒"), emit("zn", "ー"),
-];
+]);
 
 fn rule(roman: &str) -> Option<&'static Rule> {
-    RULES.iter().find(|rule| rule.input == roman)
+    let idx = RULES.binary_search_by(|r| r.input.cmp(roman)).ok()?;
+    Some(&RULES[idx])
 }
 
 fn has_longer_rule(roman: &str) -> bool {
+    let idx = RULES.partition_point(|r| r.input <= roman);
     RULES
-        .iter()
-        .any(|rule| rule.input.len() > roman.len() && rule.input.starts_with(roman))
+        .get(idx)
+        .is_some_and(|r| r.input.len() > roman.len() && r.input.starts_with(roman))
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Romaji {
-    pending: String,
+    buf: [u8; 4],
+    len: u8,
 }
 
 impl Romaji {
     pub(crate) fn pending(&self) -> &str {
-        &self.pending
+        // buf[..len] は常に RULES の ASCII 文字列からのみ構築される
+        std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.len == 0
+    }
+
+    fn set_pending(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        self.buf[..bytes.len()].copy_from_slice(bytes);
+        self.len = bytes.len() as u8;
+    }
+
+    fn with_char<R>(&self, c: char, f: impl FnOnce(&str) -> R) -> R {
+        let mut tmp = [0u8; 8];
+        let plen = self.len as usize;
+        tmp[..plen].copy_from_slice(&self.buf[..plen]);
+        let clen = c.encode_utf8(&mut tmp[plen..]).len();
+        let joined = std::str::from_utf8(&tmp[..plen + clen]).unwrap_or("");
+        f(joined)
     }
 
     pub(crate) fn continues(&self, c: char) -> bool {
-        let joined = format!("{}{c}", self.pending);
-        has_longer_rule(&joined) || rule(&joined).is_some()
+        self.with_char(c, |joined| {
+            has_longer_rule(joined) || rule(joined).is_some()
+        })
     }
 
     pub(crate) fn feed(&mut self, c: char) -> String {
-        let joined = format!("{}{c}", self.pending);
-        if has_longer_rule(&joined) {
-            self.pending = joined;
+        let mut tmp = [0u8; 8];
+        let plen = self.len as usize;
+        tmp[..plen].copy_from_slice(&self.buf[..plen]);
+        let clen = c.encode_utf8(&mut tmp[plen..]).len();
+        let joined = std::str::from_utf8(&tmp[..plen + clen]).unwrap_or("");
+        if has_longer_rule(joined) {
+            self.set_pending(joined);
             return String::new();
         }
-        if let Some(rule) = rule(&joined) {
-            self.pending = rule.pending.to_string();
+        if let Some(rule) = rule(joined) {
+            self.set_pending(rule.pending);
             return rule.output.to_string();
         }
-        if self.pending.is_empty() {
+        if self.len == 0 {
             return c.to_string();
         }
         let mut out = self.flush().to_string();
@@ -119,18 +172,27 @@ impl Romaji {
         out
     }
 
+    pub(crate) fn peek_flush(&self) -> &'static str {
+        rule(self.pending()).map_or("", |rule| rule.output)
+    }
+
     pub(crate) fn flush(&mut self) -> &'static str {
-        let output = rule(&self.pending).map_or("", |rule| rule.output);
-        self.pending.clear();
+        let output = self.peek_flush();
+        self.len = 0;
         output
     }
 
     pub(crate) fn backspace(&mut self) -> bool {
-        self.pending.pop().is_some()
+        if self.len > 0 {
+            self.len -= 1;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.pending.clear();
+        self.len = 0;
     }
 }
 

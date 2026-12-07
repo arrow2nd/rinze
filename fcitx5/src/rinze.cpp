@@ -166,7 +166,7 @@ class RinzeState final : public fcitx::InputContextProperty,
 public:
     RinzeState(RinzeEngine &engine, InputContext &ic);
 
-    bool press(std::string key);
+    bool press(const std::string &key);
     void flush();
     void discard();
     void focusOut();
@@ -175,19 +175,26 @@ public:
     void startupFinished(RinzeStatus status, const char *message);
     void restoreNotice();
 
-    std::optional<RinzeMode> mode() const;
-    bool passthrough() const;
-    bool idle() const;
-    bool showsCandidates() const;
+    std::optional<RinzeMode> mode() const { return mode_; }
+    bool passthrough() const { return passthrough_; }
+    bool idle() const { return idle_; }
+    bool showsCandidates() const { return showsCandidates_; }
 
 private:
     bool apply(RinzeResponse *raw, bool announce = true);
+    void updateCachedState();
     void render();
 
     RinzeEngine &engine_;
     InputContext &ic_;
     ClientPtr client_;
     ResponsePtr shown_;
+    std::optional<RinzeMode> mode_;
+    bool passthrough_ = false;
+    bool idle_ = true;
+    bool showsCandidates_ = false;
+    bool hasPreedit_ = false;
+    bool hasPanel_ = false;
     std::string notice_;
     std::string diagnosis_;
 };
@@ -221,11 +228,14 @@ public:
         : state_(state.watch()), page_(rinze_response_page(response)),
           pages_(rinze_response_pages(response)) {
         setPageable(this);
-        for (size_t i = 0; i < rinze_response_candidate_count(response); i++) {
+        const size_t count = rinze_response_candidate_count(response);
+        labels_.reserve(count);
+        words_.reserve(count);
+        for (size_t i = 0; i < count; i++) {
             std::string key = rinze_response_candidate_label(response, i);
             labels_.emplace_back(key + ":");
             words_.push_back(std::make_unique<RinzeCandidate>(
-                state_, key, rinze_response_candidate_word(response, i),
+                state_, std::move(key), rinze_response_candidate_word(response, i),
                 rinze_response_candidate_annotation(response, i)));
         }
     }
@@ -281,16 +291,19 @@ class RinzePredictions final : public fcitx::CandidateList {
 public:
     explicit RinzePredictions(const RinzeResponse *response)
         : cursor_(rinze_response_prediction_selected(response)) {
-        size_t count = rinze_response_prediction_count(response);
+        const size_t count = rinze_response_prediction_count(response);
+        words_.reserve(count);
         for (size_t i = 0; i < count; i++) {
-            labels_.emplace_back();
             words_.push_back(std::make_unique<RinzePredictionWord>(
                 rinze_response_prediction_word(response, i),
                 rinze_response_prediction_annotation(response, i)));
         }
     }
 
-    const Text &label(int idx) const override { return labels_.at(idx); }
+    const Text &label(int) const override {
+        static const Text empty;
+        return empty;
+    }
     const fcitx::CandidateWord &candidate(int idx) const override {
         return *words_.at(idx);
     }
@@ -302,7 +315,6 @@ public:
 
 private:
     int cursor_;
-    std::vector<Text> labels_;
     std::vector<std::unique_ptr<RinzePredictionWord>> words_;
 };
 
@@ -673,26 +685,22 @@ void RinzeModeChoice::activate(InputContext *ic) {
 RinzeState::RinzeState(RinzeEngine &engine, InputContext &ic)
     : engine_(engine), ic_(ic), client_(rinze_client_new(engine.service())) {}
 
-std::optional<RinzeMode> RinzeState::mode() const {
+void RinzeState::updateCachedState() {
     if (!shown_) {
-        return std::nullopt;
+        mode_ = std::nullopt;
+        passthrough_ = false;
+        idle_ = true;
+        showsCandidates_ = false;
+        return;
     }
-    return rinze_response_mode(shown_.get());
+    const RinzeResponse *r = shown_.get();
+    mode_ = rinze_response_mode(r);
+    passthrough_ = rinze_response_passthrough(r);
+    idle_ = rinze_response_idle(r);
+    showsCandidates_ = rinze_response_candidate_count(r) > 0;
 }
 
-bool RinzeState::passthrough() const {
-    return shown_ && rinze_response_passthrough(shown_.get());
-}
-
-bool RinzeState::idle() const {
-    return !shown_ || rinze_response_idle(shown_.get());
-}
-
-bool RinzeState::showsCandidates() const {
-    return shown_ && rinze_response_candidate_count(shown_.get()) > 0;
-}
-
-bool RinzeState::press(std::string key) {
+bool RinzeState::press(const std::string &key) {
     const char *surrounding = nullptr;
     size_t cursor = 0;
     const char *missing = "capability なし";
@@ -776,75 +784,104 @@ bool RinzeState::apply(RinzeResponse *raw, bool announce) {
             return true;
         }
         shown_.reset();
+        updateCachedState();
         render();
         if (failure == RINZE_FAILURE_STARTING) {
             engine_.watchStartup(ic_);
         }
         return false;
     }
-    std::string commit = rinze_response_commit(response.get());
-    if (!commit.empty()) {
+    const char *commit = rinze_response_commit(response.get());
+    if (*commit != '\0') {
         ic_.commitString(commit);
     }
-    auto before = mode();
+    auto before = mode_;
     bool handled = rinze_response_handled(response.get());
     shown_ = std::move(response);
+    updateCachedState();
     notice_.clear();
     render();
-    if (mode() != before) {
+    if (mode_ != before) {
         engine_.modeChanged(ic_, announce && before.has_value());
     }
     return handled;
 }
 
 void RinzeState::render() {
+    const char *preeditStr = shown_ ? rinze_response_preedit(shown_.get()) : "";
+    const bool wantPreedit = *preeditStr != '\0';
+    const bool clientPreedit = ic_.capabilityFlags().test(CapabilityFlag::Preedit);
+
+    const char *prompt = nullptr;
+    const char *text = nullptr;
+    const char *typing = nullptr;
+    const bool hasMinibuffer =
+        shown_ && rinze_response_minibuffer(shown_.get(), &prompt, &text, &typing);
+    const bool hasCandidates = showsCandidates_;
+    const bool hasPredictions =
+        shown_ && !hasCandidates && rinze_response_prediction_count(shown_.get()) > 0;
+    const char *annotation =
+        (shown_ && !hasCandidates && !hasPredictions) ? rinze_response_annotation(shown_.get()) : "";
+    const bool hasAnnotation = *annotation != '\0';
+    const bool hasNotice = !notice_.empty();
+    const bool hasDiagnosis = engine_.debug() && !diagnosis_.empty();
+
+    const bool wantPanel = (!clientPreedit && wantPreedit) || hasMinibuffer || hasCandidates ||
+                           hasPredictions || hasAnnotation || hasNotice || hasDiagnosis;
+    if (!wantPreedit && !hasPreedit_ && !wantPanel && !hasPanel_) {
+        return;
+    }
+
     auto &panel = ic_.inputPanel();
     panel.reset();
-    std::vector<std::string> aux;
-    if (shown_) {
+    if (wantPreedit) {
         Text preedit;
-        preedit.append(rinze_response_preedit(shown_.get()),
-                       {TextFormatFlag::Underline, TextFormatFlag::DontCommit});
+        preedit.append(preeditStr, {TextFormatFlag::Underline, TextFormatFlag::DontCommit});
         preedit.setCursor(static_cast<int>(preedit.textLength()));
-        if (ic_.capabilityFlags().test(CapabilityFlag::Preedit)) {
+        if (clientPreedit) {
             panel.setClientPreedit(preedit);
         } else {
             panel.setPreedit(preedit);
         }
-        const char *prompt = nullptr;
-        const char *text = nullptr;
-        const char *typing = nullptr;
-        if (rinze_response_minibuffer(shown_.get(), &prompt, &text, &typing)) {
-            panel.setAuxUp(Text(std::string(prompt) + text + typing));
-        }
-        if (showsCandidates()) {
-            panel.setCandidateList(std::make_unique<RinzePage>(*this, shown_.get()));
-            aux.push_back("[" + std::to_string(rinze_response_page(shown_.get()) + 1) + "/" +
-                          std::to_string(rinze_response_pages(shown_.get())) + "]");
-        } else if (rinze_response_prediction_count(shown_.get()) > 0) {
-            panel.setCandidateList(std::make_unique<RinzePredictions>(shown_.get()));
-        } else {
-            std::string annotation = rinze_response_annotation(shown_.get());
-            if (!annotation.empty()) {
-                aux.push_back(std::move(annotation));
-            }
-        }
     }
-    if (!notice_.empty()) {
+    if (hasMinibuffer) {
+        std::string up;
+        up.reserve(std::strlen(prompt) + std::strlen(text) + std::strlen(typing));
+        up.append(prompt);
+        up.append(text);
+        up.append(typing);
+        panel.setAuxUp(Text(std::move(up)));
+    }
+    std::string auxDown;
+    if (hasCandidates) {
+        panel.setCandidateList(std::make_unique<RinzePage>(*this, shown_.get()));
+        auxDown = "[" + std::to_string(rinze_response_page(shown_.get()) + 1) + "/" +
+                  std::to_string(rinze_response_pages(shown_.get())) + "]";
+    } else if (hasPredictions) {
+        panel.setCandidateList(std::make_unique<RinzePredictions>(shown_.get()));
+    } else if (hasAnnotation) {
+        auxDown = annotation;
+    }
+    if (hasNotice) {
         panel.setAuxUp(Text("rinze: " + notice_));
     }
-    if (engine_.debug() && !diagnosis_.empty()) {
-        aux.push_back(diagnosis_);
-    }
-    if (!aux.empty()) {
-        std::string joined;
-        for (const auto &part : aux) {
-            joined += (joined.empty() ? "" : " ") + part;
+    if (hasDiagnosis) {
+        if (!auxDown.empty()) {
+            auxDown.push_back(' ');
         }
-        panel.setAuxDown(Text(joined));
+        auxDown.append(diagnosis_);
     }
-    ic_.updatePreedit();
-    ic_.updateUserInterface(UserInterfaceComponent::InputPanel);
+    if (!auxDown.empty()) {
+        panel.setAuxDown(Text(std::move(auxDown)));
+    }
+    if (wantPreedit || hasPreedit_) {
+        ic_.updatePreedit();
+    }
+    if (wantPanel || hasPanel_) {
+        ic_.updateUserInterface(UserInterfaceComponent::InputPanel);
+    }
+    hasPreedit_ = wantPreedit;
+    hasPanel_ = wantPanel;
 }
 
 class RinzeFactory final : public fcitx::AddonFactory {

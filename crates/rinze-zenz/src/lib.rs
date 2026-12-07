@@ -7,6 +7,7 @@
 //!
 //! [`Zenz::generate`] は同じプロンプトから表記をビーム探索で生成する。
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::ffi::{CString, c_char};
 use std::num::NonZeroU32;
@@ -48,6 +49,8 @@ pub struct Zenz<'m> {
     model: &'m Model,
     ctx: LlamaContext<'m>,
     batch: LlamaBatch<'static>,
+    last_prompt: Vec<LlamaToken>,
+    last_prompt_logits: Vec<f32>,
 }
 
 /// 生成した表記と、その対数尤度。
@@ -118,7 +121,35 @@ impl<'m> Zenz<'m> {
             model,
             ctx: model.llama.new_context(&model.backend, cparams)?,
             batch: LlamaBatch::new(N_CTX as usize, 1),
+            last_prompt: Vec::new(),
+            last_prompt_logits: Vec::new(),
         })
+    }
+
+    /// プロンプトを seq 0 に評価し、末尾トークンの logits を `self.last_prompt_logits` へ用意する。
+    /// 直前と全く同じプロンプトなら seq 0 の KV キャッシュと logits を再利用し、decode を省く。
+    fn eval_prompt(&mut self, prompt: &[LlamaToken]) -> Result<()> {
+        if self.last_prompt == prompt && !self.last_prompt_logits.is_empty() {
+            // seq 0 の 0..p だけ残し、他系列の KV キャッシュを片付ける
+            for seq in 1..N_SEQ_MAX {
+                self.ctx.clear_kv_cache_seq(Some(seq), None, None)?;
+            }
+            self.ctx
+                .clear_kv_cache_seq(Some(0), Some(prompt.len() as u32), None)?;
+            return Ok(());
+        }
+        self.last_prompt.clear();
+        self.ctx.clear_kv_cache();
+        self.batch.clear();
+        for (i, &t) in prompt.iter().enumerate() {
+            self.batch.add(t, i as i32, &[0], i + 1 == prompt.len())?;
+        }
+        self.ctx.decode(&mut self.batch)?;
+        let logits = self.ctx.get_logits_ith(self.batch.n_tokens() - 1);
+        self.last_prompt_logits.clear();
+        self.last_prompt_logits.extend_from_slice(logits);
+        self.last_prompt.extend_from_slice(prompt);
+        Ok(())
     }
 
     /// `reading` はひらがなの読み (送りがなを含む)。`candidates` も送りがなを含めた表記で渡す。
@@ -134,19 +165,16 @@ impl<'m> Zenz<'m> {
             candidates.iter().map(|c| self.tokenize(c, false)).collect();
         let p = prompt.len() as i32;
 
-        self.ctx.clear_kv_cache();
-        self.batch.clear();
-        for (i, &t) in prompt.iter().enumerate() {
-            self.batch.add(t, i as i32, &[0], i + 1 == prompt.len())?;
-        }
-        self.ctx.decode(&mut self.batch)?;
-        let prompt_logits = self.ctx.get_logits_ith(self.batch.n_tokens() - 1).to_vec();
+        self.eval_prompt(&prompt)?;
+        let prompt_logits = &self.last_prompt_logits;
+        let prompt_lse = log_sum_exp(prompt_logits);
 
         let mut scores: Vec<f64> = cands
             .iter()
             .map(|toks| {
-                toks.first()
-                    .map_or(0.0, |&head| log_prob(&prompt_logits, head))
+                toks.first().map_or(0.0, |&head| {
+                    prompt_logits[head.0 as usize] as f64 - prompt_lse
+                })
             })
             .collect();
         let continued: Vec<usize> = (0..cands.len()).filter(|&i| cands[i].len() > 1).collect();
@@ -187,26 +215,26 @@ impl<'m> Zenz<'m> {
         let p = prompt.len() as i32;
         let max_tokens = reading.chars().count() + MAX_TOKENS_BEYOND_READING;
 
-        self.ctx.clear_kv_cache();
-        self.batch.clear();
-        for (i, &t) in prompt.iter().enumerate() {
-            self.batch.add(t, i as i32, &[0], i + 1 == prompt.len())?;
-        }
-        self.ctx.decode(&mut self.batch)?;
+        self.eval_prompt(&prompt)?;
         let mut alive = vec![Beam {
             tokens: Vec::new(),
             score: 0.0,
             seq: 0,
-            batch_index: self.batch.n_tokens() - 1,
+            batch_index: -1,
         }];
         let mut done: Vec<(Vec<LlamaToken>, f64)> = Vec::new();
+        let mut top_buf: Vec<(LlamaToken, f32)> = Vec::with_capacity(width);
 
         for step in 0..=max_tokens {
             let mut next: Vec<(usize, LlamaToken, f64)> = Vec::new();
             for (b, beam) in alive.iter().enumerate() {
-                let logits = self.ctx.get_logits_ith(beam.batch_index);
-                let lse = log_sum_exp(logits);
-                for (token, logit) in top_k(logits, width) {
+                let logits = if beam.batch_index < 0 {
+                    self.last_prompt_logits.as_slice()
+                } else {
+                    self.ctx.get_logits_ith(beam.batch_index)
+                };
+                let lse = top_k_and_lse(logits, width, &mut top_buf);
+                for &(token, logit) in &top_buf {
                     let score = beam.score + logit as f64 - lse;
                     if self.model.stops[token.0 as usize] {
                         if !beam.tokens.is_empty() {
@@ -260,29 +288,39 @@ impl<'m> Zenz<'m> {
                     .iter()
                     .flat_map(|&t| vocab.token_to_piece(t, false, None))
                     .collect();
-                let text = from_model_text(&String::from_utf8(bytes).ok()?);
+                let text = from_model_text(String::from_utf8(bytes).ok()?);
                 Some(Generated { text, score })
             })
             .collect())
     }
 
     fn tokenize(&self, text: &str, add_bos: bool) -> Vec<LlamaToken> {
+        let text = to_model_text(text);
         self.model
             .llama
             .vocab()
-            .tokenize(to_model_text(text).as_bytes(), add_bos, false)
+            .tokenize(text.as_bytes(), add_bos, false)
     }
 }
 
-fn to_model_text(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control())
-        .map(|c| if c == ' ' { '　' } else { c })
-        .collect()
+fn to_model_text(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(|c| c.is_control() || c == ' ') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .filter(|c| !c.is_control())
+            .map(|c| if c == ' ' { '　' } else { c })
+            .collect(),
+    )
 }
 
-fn from_model_text(text: &str) -> String {
-    text.replace('　', " ")
+fn from_model_text(text: String) -> String {
+    if text.contains('　') {
+        text.replace('　', " ")
+    } else {
+        text
+    }
 }
 
 /// `items` を、1 回の decode に載せる組に分ける。組は `N_SEQ_MAX - 1` 件までで、`outputs` の和が `OUTPUTS_PER_DECODE` を超えない。
@@ -338,16 +376,47 @@ fn log_sum_exp(logits: &[f32]) -> f64 {
         .ln()
 }
 
-fn top_k(logits: &[f32], k: usize) -> Vec<(LlamaToken, f32)> {
-    let mut items: Vec<(LlamaToken, f32)> = logits
+fn top_k_and_lse(logits: &[f32], k: usize, top: &mut Vec<(LlamaToken, f32)>) -> f64 {
+    top.clear();
+    let k = k.min(logits.len());
+    if k == 0 {
+        return f64::NEG_INFINITY;
+    }
+    let mut min_idx = 0usize;
+    let mut min_val = f32::INFINITY;
+    let mut max_val = f32::NEG_INFINITY;
+
+    for (i, &v) in logits.iter().enumerate() {
+        if v > max_val {
+            max_val = v;
+        }
+        if top.len() < k {
+            if v < min_val {
+                min_val = v;
+                min_idx = top.len();
+            }
+            top.push((LlamaToken(i as i32), v));
+        } else if v > min_val {
+            top[min_idx] = (LlamaToken(i as i32), v);
+            let mut new_min_idx = 0;
+            let mut new_min_val = top[0].1;
+            for (j, &(_, tv)) in top.iter().enumerate().skip(1) {
+                if tv < new_min_val {
+                    new_min_val = tv;
+                    new_min_idx = j;
+                }
+            }
+            min_idx = new_min_idx;
+            min_val = new_min_val;
+        }
+    }
+
+    let max = max_val as f64;
+    max + logits
         .iter()
-        .enumerate()
-        .map(|(i, &v)| (LlamaToken(i as i32), v))
-        .collect();
-    let k = k.min(items.len());
-    items.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-    items.truncate(k);
-    items
+        .map(|&v| (v as f64 - max).exp())
+        .sum::<f64>()
+        .ln()
 }
 
 fn is_stripped_prompt_char(c: char) -> bool {
@@ -355,14 +424,25 @@ fn is_stripped_prompt_char(c: char) -> bool {
 }
 
 fn build_prompt(left_context: &str, reading: &str) -> String {
-    let mut s = String::new();
-    let chars: Vec<char> = left_context
+    let mut tail = ['\0'; LEFT_CONTEXT_CHARS];
+    let mut count = 0;
+    for c in left_context
         .chars()
+        .rev()
         .filter(|&c| !is_stripped_prompt_char(c))
-        .collect();
-    if !chars.is_empty() {
+    {
+        tail[count] = c;
+        count += 1;
+        if count == LEFT_CONTEXT_CHARS {
+            break;
+        }
+    }
+    let mut s = String::with_capacity(count * 3 + reading.len() + 9);
+    if count > 0 {
         s.push(TAG_CONTEXT);
-        s.extend(&chars[chars.len().saturating_sub(LEFT_CONTEXT_CHARS)..]);
+        for &c in tail[..count].iter().rev() {
+            s.push(c);
+        }
     }
     s.push(TAG_INPUT);
     s.extend(

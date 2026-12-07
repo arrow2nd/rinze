@@ -23,16 +23,17 @@ pub mod learning;
 pub mod user_dict;
 mod worker;
 
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use history::History;
-use rinze_dict::Dictionary;
+use rinze_dict::{Dictionary, DictionaryBuilder};
 use rinze_engine::{Converter, Key, Midashi, Mode, Pick, Query, Response, Session};
+use rinze_socket::msgpack as mp;
 use rinze_zenz::Zenz;
 use rmpv::Value;
 use user_dict::UserDictionary;
@@ -82,7 +83,7 @@ const MSGPACK_RPC_RESPONSE: u64 = 1;
 
 pub struct Backend {
     pub dict: Dictionary,
-    pub user: Mutex<UserDictionary>,
+    pub user: RwLock<UserDictionary>,
     pub learning: Learning,
     /// モデルを読めなかったときは None で、辞書と学習の履歴だけで並べる。
     scorer: Option<Worker<Scorer>>,
@@ -102,23 +103,21 @@ struct Scored {
 
 pub enum Learning {
     Off,
-    On(Mutex<History>),
+    On(RwLock<History>),
 }
 
 /// システム辞書を渡した順に読み、同じ見出しの候補を先の辞書の候補のあとに重複なく続けた 1 つの辞書にする。
 pub fn load_dictionaries<P: AsRef<Path>>(
     paths: impl IntoIterator<Item = P>,
 ) -> Result<Dictionary, String> {
-    let bytes = paths
-        .into_iter()
-        .map(|path| {
-            let path = path.as_ref();
-            std::fs::read(path).map_err(|e| format!("辞書 {} を読めない: {e}", path.display()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Dictionary::merged(
-        bytes.iter().map(|b| rinze_dict::decode(b)),
-    ))
+    let mut builder = DictionaryBuilder::new();
+    for path in paths {
+        let path = path.as_ref();
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("辞書 {} を読めない: {e}", path.display()))?;
+        builder.push_bytes(&bytes);
+    }
+    Ok(builder.finish())
 }
 
 /// ユーザー辞書の候補にシステム辞書の候補を続け、重複を 1 つにまとめる。ユーザー辞書で外した語はシステム辞書から取らない。
@@ -134,6 +133,13 @@ pub fn lookup(dict: &Dictionary, user: &UserDictionary, midashi: &Midashi) -> Ve
     words
 }
 
+fn in_dictionary(dict: &Dictionary, user: &UserDictionary, key: &str, word: &str) -> bool {
+    if user.lookup(key).any(|w| w == word) {
+        return true;
+    }
+    dict.lookup(key).any(|w| w == word) && !user.ignored(key).iter().any(|i| i == word)
+}
+
 /// 表記 `surface` が読み `reading` (ひらがな) に対応しうるか。
 /// 表記の中のかなは読みの同じ位置のかなと一致し、かな以外 (漢字や英字) の連なりは読みの 1 字以上に当たるものとして調べる。
 /// 制御文字を含む表記は受け付けない。
@@ -141,12 +147,70 @@ pub fn reads_as(surface: &str, reading: &str) -> bool {
     if surface.chars().any(char::is_control) {
         return false;
     }
+    let mut reading_buf = ['\0'; 63];
+    let mut rlen = 0;
+    let mut reading_overflow = false;
+    for c in reading.chars() {
+        if rlen < reading_buf.len() {
+            reading_buf[rlen] = c;
+            rlen += 1;
+        } else {
+            reading_overflow = true;
+            break;
+        }
+    }
+    if !reading_overflow {
+        return reads_as_bitset(surface, &reading_buf[..rlen]);
+    }
+    reads_as_long(surface, reading)
+}
+
+fn reads_as_bitset(surface: &str, reading: &[char]) -> bool {
+    let n = reading.len();
+    let full_mask = (1u64 << (n + 1)) - 1;
+    let mut reach: u64 = 1;
+    let mut chars = surface.chars().peekable();
+    while let Some(c) = chars.next() {
+        let mut next: u64 = 0;
+        match hiragana(c) {
+            Some(kana) => {
+                let mut bits = reach & ((1u64 << n) - 1);
+                while bits != 0 {
+                    let i = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if reading[i] == kana {
+                        next |= 1u64 << (i + 1);
+                    }
+                }
+            }
+            None => {
+                while chars.peek().is_some_and(|&c| hiragana(c).is_none()) {
+                    chars.next();
+                }
+                if reach != 0 {
+                    let first = reach.trailing_zeros();
+                    if (first as usize) < n {
+                        next = full_mask & !((1u64 << (first + 1)) - 1);
+                    }
+                }
+            }
+        }
+        reach = next;
+        if reach == 0 {
+            return false;
+        }
+    }
+    (reach & (1u64 << n)) != 0
+}
+
+fn reads_as_long(surface: &str, reading: &str) -> bool {
     let reading: Vec<char> = reading.chars().collect();
     let mut reach = vec![false; reading.len() + 1];
+    let mut next = vec![false; reading.len() + 1];
     reach[0] = true;
     let mut chars = surface.chars().peekable();
     while let Some(c) = chars.next() {
-        let mut next = vec![false; reading.len() + 1];
+        next.fill(false);
         match hiragana(c) {
             Some(kana) => {
                 for i in (0..reading.len()).filter(|&i| reach[i] && reading[i] == kana) {
@@ -162,7 +226,7 @@ pub fn reads_as(surface: &str, reading: &str) -> bool {
                 }
             }
         }
-        reach = next;
+        std::mem::swap(&mut reach, &mut next);
     }
     reach[reading.len()]
 }
@@ -187,7 +251,7 @@ impl Backend {
     ) -> Self {
         Self {
             dict,
-            user: Mutex::new(user),
+            user: RwLock::new(user),
             learning,
             scorer: zenz.map(|zenz| Worker::spawn(Scorer { zenz, last: None })),
         }
@@ -203,14 +267,25 @@ impl Backend {
             .map_err(|e| format!("zenz: {e}"))?
     }
 
-    pub fn user(&self) -> std::sync::MutexGuard<'_, UserDictionary> {
-        self.user.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn user(&self) -> RwLockReadGuard<'_, UserDictionary> {
+        self.user.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn history(&self) -> Option<std::sync::MutexGuard<'_, History>> {
+    fn user_mut(&self) -> RwLockWriteGuard<'_, UserDictionary> {
+        self.user.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn history(&self) -> Option<RwLockReadGuard<'_, History>> {
         match &self.learning {
             Learning::Off => None,
-            Learning::On(history) => Some(history.lock().unwrap_or_else(|e| e.into_inner())),
+            Learning::On(history) => Some(history.read().unwrap_or_else(|e| e.into_inner())),
+        }
+    }
+
+    fn history_mut(&self) -> Option<RwLockWriteGuard<'_, History>> {
+        match &self.learning {
+            Learning::Off => None,
+            Learning::On(history) => Some(history.write().unwrap_or_else(|e| e.into_inner())),
         }
     }
 
@@ -222,10 +297,16 @@ impl Backend {
             return words;
         }
         let key = query.midashi.key();
-        let choices = self
-            .history()
-            .map_or_else(Vec::new, |h| h.choices(&key).to_vec());
-        let bonus = |word: &str| learning::bonus(&choices, word, query.left_context);
+        let winner = self.history().and_then(|h| {
+            learning::winner(h.choices(&key), query.left_context)
+                .map(|(word, boost)| (word.to_string(), boost))
+        });
+        let bonus = |word: &str| {
+            winner
+                .as_ref()
+                .filter(|(w, _)| w == word)
+                .map_or(0.0, |(_, b)| *b)
+        };
         let scores = match query.midashi {
             Midashi::Abbrev(_) => None,
             Midashi::Kana { .. } => {
@@ -338,7 +419,7 @@ impl Backend {
 
     pub fn register(&self, midashi: &Midashi, word: &str) {
         let key = midashi.key();
-        match self.user().register(midashi, word) {
+        match self.user_mut().register(midashi, word) {
             Ok(()) => verbose_log!("rinzed: {key} /{word}/ を登録した"),
             Err(e) => verbose_log!("rinzed: {key} /{word}/ を登録できなかった: {e}"),
         }
@@ -346,12 +427,12 @@ impl Backend {
 
     pub fn purge(&self, midashi: &Midashi, word: &str) {
         let key = midashi.key();
-        match self.user().purge(midashi, word, &self.dict) {
+        match self.user_mut().purge(midashi, word, &self.dict) {
             Ok(true) => verbose_log!("rinzed: {key} /{word}/ を辞書から消した"),
             Ok(false) => verbose_log!("rinzed: {key} /{word}/ は消してある"),
             Err(e) => verbose_log!("rinzed: {key} /{word}/ を消せなかった: {e}"),
         }
-        if let Some(mut history) = self.history() {
+        if let Some(mut history) = self.history_mut() {
             match history.forget(&key, word) {
                 Ok(true) => verbose_log!("rinzed: {key} /{word}/ を学習の履歴から消した"),
                 Ok(false) => {}
@@ -377,13 +458,13 @@ impl Backend {
         if pick == Pick::First && query.midashi.okuri().is_some() {
             return;
         }
-        let in_dictionary = lookup(&self.dict, &self.user(), query.midashi)
-            .iter()
-            .any(|w| w == word);
-        let Some(mut history) = self.history().filter(|_| in_dictionary) else {
+        let key = query.midashi.key();
+        if !in_dictionary(&self.dict, &self.user(), &key, word) {
+            return;
+        }
+        let Some(mut history) = self.history_mut() else {
             return;
         };
-        let key = query.midashi.key();
         let started = Instant::now();
         let result = match pick {
             Pick::First => history.record_committed(&key, word, query.left_context, now_millis()),
@@ -472,7 +553,7 @@ impl Converter for SharedConverter<'_> {
 }
 
 /// 1 接続ぶんの要求を、接続が切れるまで順に処理する。
-pub fn serve(stream: UnixStream, backend: &Backend) -> std::io::Result<()> {
+pub fn serve(stream: UnixStream, backend: &Backend) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = BufWriter::new(stream);
     let mut session = Session::default();
@@ -482,8 +563,11 @@ pub fn serve(stream: UnixStream, backend: &Backend) -> std::io::Result<()> {
         rinze_socket::frame::MAX_MESSAGE_BYTES,
         &mut frame,
     )? {
-        let message =
-            rmpv::decode::read_value(&mut frame.as_slice()).map_err(std::io::Error::other)?;
+        let message = rmpv::decode::read_value(&mut frame.as_slice()).map_err(io::Error::other)?;
+        if frame.capacity() > 64 * 1024 {
+            frame.clear();
+            frame.shrink_to(4096);
+        }
         let Some([kind, msgid, method, params]) = message.as_array().map(Vec::as_slice) else {
             continue;
         };
@@ -491,20 +575,16 @@ pub fn serve(stream: UnixStream, backend: &Backend) -> std::io::Result<()> {
             continue;
         }
         let result = dispatch(&mut session, backend, method.as_str().unwrap_or(""), params);
-        let (error, result) = match result {
-            Ok(r) => (Value::Nil, r),
-            Err(e) => (Value::from(e), Value::Nil),
-        };
-        let reply = Value::Array(vec![
-            Value::from(MSGPACK_RPC_RESPONSE),
-            msgid.clone(),
-            error,
-            result,
-        ]);
-        rmpv::encode::write_value(&mut writer, &reply).map_err(std::io::Error::other)?;
+        write_rpc_reply(&mut writer, msgid, result, backend)?;
         writer.flush()?;
     }
     Ok(())
+}
+
+#[allow(clippy::large_enum_variant)]
+enum DispatchResult {
+    Response(Response),
+    Lookup { words: Vec<String>, key: String },
 }
 
 fn dispatch(
@@ -512,7 +592,7 @@ fn dispatch(
     backend: &Backend,
     method: &str,
     params: &Value,
-) -> Result<Value, String> {
+) -> Result<DispatchResult, String> {
     let params = params.as_array().map(Vec::as_slice).unwrap_or(&[]);
     let converter = &mut SharedConverter(backend);
     let response = match method {
@@ -555,20 +635,147 @@ fn dispatch(
                 midashi: &midashi,
             };
             let words = backend.candidates(&query);
-            let items = words
-                .into_iter()
-                .map(|word| {
-                    let note = backend
-                        .annotation(&midashi, &word)
-                        .map_or(Value::Nil, Value::from);
-                    Value::Array(vec![Value::from(word), note])
-                })
-                .collect();
-            return Ok(Value::Array(items));
+            let key = midashi.key();
+            return Ok(DispatchResult::Lookup { words, key });
         }
         _ => return Err(format!("未知のメソッド: {method}")),
     };
-    Ok(encode_response(&response))
+    Ok(DispatchResult::Response(response))
+}
+
+fn write_rpc_reply(
+    w: &mut impl Write,
+    msgid: &Value,
+    result: Result<DispatchResult, String>,
+    backend: &Backend,
+) -> io::Result<()> {
+    mp::write_array_len(w, 4)?;
+    mp::write_u64(w, MSGPACK_RPC_RESPONSE)?;
+    if let Some(id) = msgid.as_u64() {
+        mp::write_u64(w, id)?;
+    } else {
+        rmpv::encode::write_value(w, msgid).map_err(io::Error::other)?;
+    }
+    match result {
+        Ok(DispatchResult::Response(r)) => {
+            mp::write_nil(w)?;
+            write_response(w, &r)
+        }
+        Ok(DispatchResult::Lookup { words, key }) => {
+            mp::write_nil(w)?;
+            let user = backend.user();
+            mp::write_array_len(w, words.len())?;
+            for word in &words {
+                let note = user
+                    .annotation(&key, word)
+                    .or_else(|| backend.dict.annotation(&key, word));
+                mp::write_array_len(w, 2)?;
+                mp::write_str(w, word)?;
+                mp::write_opt_str(w, note)?;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            mp::write_str(w, &e)?;
+            mp::write_nil(w)
+        }
+    }
+}
+
+fn write_response(w: &mut impl Write, r: &Response) -> io::Result<()> {
+    mp::write_map_len(w, 11)?;
+
+    mp::write_str(w, "handled")?;
+    mp::write_bool(w, r.handled)?;
+
+    mp::write_str(w, "commit")?;
+    mp::write_str(w, &r.commit)?;
+
+    mp::write_str(w, "preedit")?;
+    mp::write_str(w, &r.preedit)?;
+
+    mp::write_str(w, "annotation")?;
+    mp::write_opt_str(w, r.annotation.as_deref())?;
+
+    mp::write_str(w, "candidates")?;
+    write_candidates(w, r.candidates.as_ref())?;
+
+    mp::write_str(w, "predictions")?;
+    write_predictions(w, r.predictions.as_ref())?;
+
+    mp::write_str(w, "minibuffer")?;
+    write_minibuffer(w, r.minibuffer.as_ref())?;
+
+    mp::write_str(w, "mode")?;
+    mp::write_str(w, mode_name(r.mode))?;
+
+    mp::write_str(w, "passthrough")?;
+    mp::write_bool(w, r.passthrough)?;
+
+    mp::write_str(w, "reading")?;
+    mp::write_opt_str(w, r.reading.as_deref())?;
+
+    mp::write_str(w, "version")?;
+    mp::write_u64(w, r.version)
+}
+
+fn write_candidates(
+    w: &mut impl Write,
+    page: Option<&rinze_engine::CandidatePage>,
+) -> io::Result<()> {
+    let Some(page) = page else {
+        return mp::write_nil(w);
+    };
+    mp::write_map_len(w, 3)?;
+    mp::write_str(w, "items")?;
+    mp::write_array_len(w, page.items.len())?;
+    let mut label_buf = [0u8; 4];
+    for item in &page.items {
+        mp::write_array_len(w, 3)?;
+        mp::write_str(w, item.label.encode_utf8(&mut label_buf))?;
+        mp::write_str(w, &item.word)?;
+        mp::write_opt_str(w, item.annotation.as_deref())?;
+    }
+    mp::write_str(w, "page")?;
+    mp::write_u64(w, page.page as u64)?;
+    mp::write_str(w, "pages")?;
+    mp::write_u64(w, page.pages as u64)
+}
+
+fn write_predictions(
+    w: &mut impl Write,
+    preds: Option<&rinze_engine::Predictions>,
+) -> io::Result<()> {
+    let Some(preds) = preds else {
+        return mp::write_nil(w);
+    };
+    mp::write_map_len(w, 2)?;
+    mp::write_str(w, "items")?;
+    mp::write_array_len(w, preds.items.len())?;
+    for item in &preds.items {
+        mp::write_array_len(w, 3)?;
+        mp::write_str(w, &item.word)?;
+        mp::write_str(w, &item.reading)?;
+        mp::write_opt_str(w, item.annotation.as_deref())?;
+    }
+    mp::write_str(w, "selected")?;
+    match preds.selected {
+        Some(i) => mp::write_u64(w, i as u64),
+        None => mp::write_nil(w),
+    }
+}
+
+fn write_minibuffer(w: &mut impl Write, line: Option<&rinze_engine::Minibuffer>) -> io::Result<()> {
+    let Some(line) = line else {
+        return mp::write_nil(w);
+    };
+    mp::write_map_len(w, 3)?;
+    mp::write_str(w, "prompt")?;
+    mp::write_str(w, &line.prompt)?;
+    mp::write_str(w, "text")?;
+    mp::write_str(w, &line.text)?;
+    mp::write_str(w, "preedit")?;
+    mp::write_str(w, &line.preedit)
 }
 
 fn parse_key(name: &str) -> Result<Key, String> {
@@ -606,73 +813,6 @@ fn mode_name(mode: Mode) -> &'static str {
         Mode::Ascii => "ascii",
         Mode::FullwidthLatin => "fullwidth-latin",
     }
-}
-
-fn encode_response(r: &Response) -> Value {
-    let candidates = r.candidates.as_ref().map_or(Value::Nil, |page| {
-        let items = page
-            .items
-            .iter()
-            .map(|item| {
-                Value::Array(vec![
-                    item.label.to_string().into(),
-                    item.word.as_str().into(),
-                    item.annotation.as_deref().map_or(Value::Nil, Value::from),
-                ])
-            })
-            .collect();
-        Value::Map(vec![
-            ("items".into(), Value::Array(items)),
-            ("page".into(), page.page.into()),
-            ("pages".into(), page.pages.into()),
-        ])
-    });
-    let predictions = r.predictions.as_ref().map_or(Value::Nil, |preds| {
-        let items = preds
-            .items
-            .iter()
-            .map(|item| {
-                Value::Array(vec![
-                    item.word.as_str().into(),
-                    item.reading.as_str().into(),
-                    item.annotation.as_deref().map_or(Value::Nil, Value::from),
-                ])
-            })
-            .collect();
-        Value::Map(vec![
-            ("items".into(), Value::Array(items)),
-            (
-                "selected".into(),
-                preds.selected.map_or(Value::Nil, Value::from),
-            ),
-        ])
-    });
-    let minibuffer = r.minibuffer.as_ref().map_or(Value::Nil, |line| {
-        Value::Map(vec![
-            ("prompt".into(), line.prompt.as_str().into()),
-            ("text".into(), line.text.as_str().into()),
-            ("preedit".into(), line.preedit.as_str().into()),
-        ])
-    });
-    Value::Map(vec![
-        ("handled".into(), r.handled.into()),
-        ("commit".into(), r.commit.as_str().into()),
-        ("preedit".into(), r.preedit.as_str().into()),
-        (
-            "annotation".into(),
-            r.annotation.as_deref().map_or(Value::Nil, Value::from),
-        ),
-        ("candidates".into(), candidates),
-        ("predictions".into(), predictions),
-        ("minibuffer".into(), minibuffer),
-        ("mode".into(), mode_name(r.mode).into()),
-        ("passthrough".into(), r.passthrough.into()),
-        (
-            "reading".into(),
-            r.reading.as_deref().map_or(Value::Nil, Value::from),
-        ),
-        ("version".into(), r.version.into()),
-    ])
 }
 
 #[cfg(test)]
@@ -763,7 +903,7 @@ mod tests {
             Dictionary::parse("あした /明日/朝/晨/\n"),
             UserDictionary::in_memory(),
             None,
-            Learning::On(Mutex::new(history)),
+            Learning::On(RwLock::new(history)),
         );
         let asita = kana("あした", None);
         let query = |left_context| Query {
@@ -816,7 +956,7 @@ mod tests {
             Dictionary::parse("ひみつ /秘密/秘/\n"),
             user,
             None,
-            Learning::On(Mutex::new(history)),
+            Learning::On(RwLock::new(history)),
         );
         assert_eq!(
             backend.predict("佐藤", "ひ"),

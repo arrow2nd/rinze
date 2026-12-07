@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 /// 入力先のアプリが知らせた、カーソルの前後の文字列。`cursor` は文字数で数える。
 #[derive(Debug, Clone, Copy)]
 pub struct Surrounding<'a> {
@@ -25,7 +27,7 @@ pub struct LeftContext {
 // 届いた surrounding text が前と同じなら前と同じ左文脈を使い、変わっていれば、前に変わってから表示した未確定文字列と突き合わせる。
 #[derive(Debug, Default)]
 pub(crate) struct PreeditTrail {
-    shown_since_snapshot: Vec<String>,
+    shown_since_snapshot: VecDeque<String>,
     displayed: String,
     last: Option<(String, usize, LeftContext)>,
 }
@@ -36,16 +38,17 @@ const MAX_LEFT_CONTEXT_CHARS: usize = 40;
 
 impl PreeditTrail {
     pub(crate) fn displayed(&mut self, preedit: &str) {
-        self.displayed = preedit.to_string();
+        self.displayed.clear();
+        self.displayed.push_str(preedit);
         if preedit.is_empty()
-            || self.shown_since_snapshot.last().map(String::as_str) == Some(preedit)
+            || self.shown_since_snapshot.back().map(String::as_str) == Some(preedit)
         {
             return;
         }
         if self.shown_since_snapshot.len() == MAX_TRAIL {
-            self.shown_since_snapshot.remove(0);
+            self.shown_since_snapshot.pop_front();
         }
-        self.shown_since_snapshot.push(preedit.to_string());
+        self.shown_since_snapshot.push_back(preedit.to_string());
     }
 
     pub(crate) fn left_context(&mut self, surrounding: Surrounding) -> LeftContext {
@@ -55,8 +58,10 @@ impl PreeditTrail {
         {
             return left.clone();
         }
-        let recent: Vec<String> = self.shown_since_snapshot.iter().rev().cloned().collect();
-        let left = left_context(surrounding, &recent);
+        let left = left_context_iter(
+            surrounding,
+            self.shown_since_snapshot.iter().rev().map(String::as_str),
+        );
         self.last = Some((
             surrounding.text.to_string(),
             surrounding.cursor,
@@ -64,7 +69,7 @@ impl PreeditTrail {
         ));
         self.shown_since_snapshot.clear();
         if !self.displayed.is_empty() {
-            self.shown_since_snapshot.push(self.displayed.clone());
+            self.shown_since_snapshot.push_back(self.displayed.clone());
         }
         left
     }
@@ -76,24 +81,46 @@ impl PreeditTrail {
 /// Firefox はカーソルを未確定文字列の途中に置いて送ることがある (`▼明日` の表示中に、カーソルが `▼明` のあと)。
 /// 未確定文字列の全体が一致することを求めるので、本文に書かれた ▽ や ▼ は除かない。
 pub fn left_context(surrounding: Surrounding, recent_preedits: &[String]) -> LeftContext {
-    let chars: Vec<char> = surrounding.text.chars().collect();
-    let cursor = surrounding.cursor.min(chars.len());
-    let preedit_start = recent_preedits.iter().find_map(|preedit| {
-        let preedit: Vec<char> = preedit.chars().collect();
+    left_context_iter(surrounding, recent_preedits.iter().map(String::as_str))
+}
+
+fn left_context_iter<'a>(
+    surrounding: Surrounding<'_>,
+    mut recent_preedits: impl Iterator<Item = &'a str>,
+) -> LeftContext {
+    let text = surrounding.text;
+    let cursor_byte = text
+        .char_indices()
+        .nth(surrounding.cursor)
+        .map_or(text.len(), |(b, _)| b);
+    let before_cursor = &text[..cursor_byte];
+    let preedit_start_byte = recent_preedits.find_map(|preedit| {
         if preedit.is_empty() {
             return None;
         }
-        (cursor.saturating_sub(preedit.len())..cursor)
+        let preedit_chars = preedit.chars().count();
+        before_cursor
+            .char_indices()
             .rev()
-            .find(|&start| chars.get(start..start + preedit.len()) == Some(&preedit[..]))
+            .take(preedit_chars)
+            .find_map(|(byte_start, _)| {
+                text[byte_start..]
+                    .starts_with(preedit)
+                    .then_some(byte_start)
+            })
     });
-    let (end, origin) = match preedit_start {
+    let (end_byte, origin) = match preedit_start_byte {
         Some(start) => (start, Origin::PreeditRemoved),
-        None => (cursor, Origin::Surrounding),
+        None => (cursor_byte, Origin::Surrounding),
     };
-    let begin = end.saturating_sub(MAX_LEFT_CONTEXT_CHARS);
+    let slice = &text[..end_byte];
+    let begin_byte = slice
+        .char_indices()
+        .rev()
+        .nth(MAX_LEFT_CONTEXT_CHARS - 1)
+        .map_or(0, |(b, _)| b);
     LeftContext {
-        text: chars[begin..end].iter().collect(),
+        text: slice[begin_byte..].to_string(),
         origin,
     }
 }

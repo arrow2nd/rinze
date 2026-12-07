@@ -21,6 +21,9 @@ rmpv = "1"
 
 [profile.release]
 debug = false
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 [workspace.lints.rust]
 unreachable_pub = "warn"

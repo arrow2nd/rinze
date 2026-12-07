@@ -21,10 +21,6 @@ function M.left_context()
   return (before:gsub(DELIMITED, ''))
 end
 
-local function expect_current(session)
-  session.expect = { line = vim.fn.getcmdline(), pos = vim.fn.getcmdpos() }
-end
-
 -- 確定文字列を `pos` に入れる。setcmdline は CmdlineChanged と CursorMovedC を起こすので、
 -- 先に期待する状態を覚えておき、自分の書き換えをカーソルの移動と取り違えない
 local function insert_at(session, pos, text)
@@ -55,12 +51,13 @@ function M.cursor_left_preedit(session)
 end
 
 -- コマンドラインの画面上の位置。長い行は折り返して上へ伸び、'cmdheight' が 2 以上なら領域の先頭から描く
-local function geometry()
+local function geometry(line, pos)
   local columns = vim.o.columns
-  local line = vim.fn.getcmdline()
+  line = line or vim.fn.getcmdline()
+  pos = pos or vim.fn.getcmdpos()
   local offset = vim.fn.getcmdscreenpos() - 1
-  local prompt = offset - vim.fn.strdisplaywidth(line:sub(1, vim.fn.getcmdpos() - 1))
-  local rows = math.floor((prompt + vim.fn.strdisplaywidth(line)) / columns) + 1
+  local prompt = offset - vim.api.nvim_strwidth(line:sub(1, pos - 1))
+  local rows = math.floor((prompt + vim.api.nvim_strwidth(line)) / columns) + 1
   local top = vim.o.lines - math.max(rows, vim.o.cmdheight)
   return {
     top = top,
@@ -69,6 +66,7 @@ local function geometry()
   }
 end
 
+local cached_geometry = nil
 local PREEDIT_ZINDEX = 250
 
 local function close_overlay(session)
@@ -83,7 +81,9 @@ end
 
 -- フロートは後ろの文字を隠すので、カーソルより後ろのコマンドラインも続けて描き、挿入モードの inline の仮想テキストと同じに見せる
 function M.show_preedit(session, preedit)
-  expect_current(session)
+  local line, pos = vim.fn.getcmdline(), vim.fn.getcmdpos()
+  session.expect = { line = line, pos = pos }
+  cached_geometry = nil
   if preedit == '' then
     close_overlay(session)
     return
@@ -93,20 +93,21 @@ function M.show_preedit(session, preedit)
   if not (overlay.buf and vim.api.nvim_buf_is_valid(overlay.buf)) then
     overlay.buf = vim.api.nvim_create_buf(false, true)
   end
-  local line = vim.fn.getcmdline()
-  local after = line:sub(vim.fn.getcmdpos())
-  vim.api.nvim_buf_set_lines(overlay.buf, 0, -1, false, { preedit .. after })
+  local after = line:sub(pos)
+  local shown = preedit .. after
+  vim.api.nvim_buf_set_lines(overlay.buf, 0, -1, false, { shown })
   vim.api.nvim_buf_set_extmark(overlay.buf, ns, 0, 0, {
     id = 1,
     end_col = #preedit,
     hl_group = 'RinzePreedit',
   })
-  local where = geometry()
+  local where = geometry(line, pos)
+  cached_geometry = where
   local opts = {
     relative = 'editor',
     row = where.cursor_row,
     col = where.cursor_col,
-    width = math.max(1, math.min(vim.fn.strdisplaywidth(preedit .. after), vim.o.columns - where.cursor_col)),
+    width = math.max(1, math.min(vim.api.nvim_strwidth(shown), vim.o.columns - where.cursor_col)),
     height = 1,
     style = 'minimal',
     -- 'winborder' の枠がつくと、コマンドラインの文字に重ならない
@@ -125,7 +126,7 @@ end
 
 -- 候補の一覧と辞書登録の入力欄は、コマンドラインのすぐ上にカーソルの桁から出す
 function M.float_config(width, height)
-  local where = geometry()
+  local where = cached_geometry or geometry()
   return {
     relative = 'editor',
     anchor = 'SW',
@@ -141,6 +142,7 @@ end
 
 -- コマンドラインモードでは、開いたフロートは次に画面を描き直すまで出ない
 function M.redraw()
+  cached_geometry = nil
   vim.cmd.redraw()
 end
 

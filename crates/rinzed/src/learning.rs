@@ -27,11 +27,30 @@ const MAX_CHOICES_PER_KEY: usize = 64;
 /// 履歴の保存・照合に使う左文脈を正規化する。
 /// 制御文字を除いて末尾の空白を取り、末尾の最大 [`MAX_CONTEXT_CHARS`] 文字を返す。
 pub fn normalize_context(left_context: &str) -> String {
-    let cleaned: String = left_context.chars().filter(|c| !c.is_control()).collect();
-    let trimmed = cleaned.trim_end();
-    let chars: Vec<char> = trimmed.chars().collect();
-    let start = chars.len().saturating_sub(MAX_CONTEXT_CHARS);
-    chars[start..].iter().collect()
+    let mut tail = ['\0'; MAX_CONTEXT_CHARS];
+    let mut count = 0;
+    let mut seen_non_ws = false;
+    for c in left_context.chars().rev() {
+        if c.is_control() {
+            continue;
+        }
+        if !seen_non_ws {
+            if c.is_whitespace() {
+                continue;
+            }
+            seen_non_ws = true;
+        }
+        tail[count] = c;
+        count += 1;
+        if count == MAX_CONTEXT_CHARS {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(count * 3);
+    for &c in tail[..count].iter().rev() {
+        out.push(c);
+    }
+    out
 }
 
 fn is_hiragana(c: char) -> bool {
@@ -62,10 +81,13 @@ pub(crate) fn matched_suffix_len(saved: &str, current: &str) -> Option<usize> {
     }
 }
 
-/// `word` への加点。
-/// 左文脈が一致する履歴があれば最長一致・最新の 1 件だけに [`CONTEXT_MATCH`] を加点し、
-/// 一致する履歴が無ければ見出し全体で最後に選び直した 1 件だけに汎用加点を行う。
-pub fn bonus(choices: &[Choice], word: &str, left_context: &str) -> f64 {
+/// 加点対象となる唯一の候補とその加点を返す。
+/// 左文脈が一致する履歴があれば最長一致・最新の 1 件だけに [`CONTEXT_MATCH`] を、
+/// 一致する履歴が無ければ見出し全体で最後に選び直した 1 件だけに汎用加点を返す。
+pub fn winner<'a>(choices: &'a [Choice], left_context: &str) -> Option<(&'a str, f64)> {
+    if choices.is_empty() {
+        return None;
+    }
     let current = normalize_context(left_context);
     if !current.is_empty()
         && let Some((_, _, matched)) = choices
@@ -74,34 +96,42 @@ pub fn bonus(choices: &[Choice], word: &str, left_context: &str) -> f64 {
             .filter_map(|c| matched_suffix_len(&c.context, &current).map(|len| (len, c.last, c)))
             .max_by_key(|&(len, last, _)| (len, last))
     {
-        return if matched.word == word {
-            CONTEXT_MATCH
-        } else {
-            0.0
-        };
+        return Some((matched.word.as_str(), CONTEXT_MATCH));
     }
 
-    let latest = choices.iter().filter(|c| c.learned).max_by_key(|c| c.last);
-    if latest.is_none_or(|c| c.word != word) {
-        return 0.0;
-    }
-    if current.is_empty() {
+    let latest = choices
+        .iter()
+        .filter(|c| c.learned)
+        .max_by_key(|c| c.last)?;
+    let boost = if current.is_empty() {
         WITHOUT_CONTEXT
     } else {
         WITH_CONTEXT
-    }
+    };
+    Some((latest.word.as_str(), boost))
+}
+
+/// `word` への加点。
+/// 左文脈が一致する履歴があれば最長一致・最新の 1 件だけに [`CONTEXT_MATCH`] を加点し、
+/// 一致する履歴が無ければ見出し全体で最後に選び直した 1 件だけに汎用加点を行う。
+pub fn bonus(choices: &[Choice], word: &str, left_context: &str) -> f64 {
+    winner(choices, left_context)
+        .filter(|&(w, _)| w == word)
+        .map_or(0.0, |(_, b)| b)
 }
 
 /// `scores` は `words` と同じ順の点数。点数と加点の和の大きい順に並べ、同点なら元の順を保つ。
 pub fn rank(words: Vec<String>, scores: &[f64], bonus: impl Fn(&str) -> f64) -> Vec<String> {
-    let total: Vec<f64> = words
-        .iter()
+    let mut scored: Vec<(String, f64)> = words
+        .into_iter()
         .zip(scores)
-        .map(|(word, score)| score + bonus(word))
+        .map(|(word, score)| {
+            let total = score + bonus(&word);
+            (word, total)
+        })
         .collect();
-    let mut order: Vec<usize> = (0..words.len()).collect();
-    order.sort_by(|&a, &b| total[b].total_cmp(&total[a]));
-    order.into_iter().map(|i| words[i].clone()).collect()
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.into_iter().map(|(word, _)| word).collect()
 }
 
 /// 時刻が前後しても (別の rinzed の記録と合わせるときなど)、新しいほうを残す。

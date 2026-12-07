@@ -4,17 +4,18 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// 見出しと候補の文字列を 1 つの `text` に詰め、見出しの順に並べた `entries` を二分探索で引く。
-/// 文字列ごとに確保しないので、7 つの辞書を合わせても HashMap と String で持つときの 3 割ほどで済む。
+/// 見出しと候補の文字列を連続バッファに詰め、見出しの順に並べた `entries` を二分探索で引く。
+/// 末尾の番兵で各範囲の終端を表すため、`Entry` は 8 バイト、候補オフセットは 4 バイトで済む。
 #[derive(Debug, Default)]
 pub struct Dictionary {
-    text: String,
+    key_text: String,
+    val_text: String,
     entries: Vec<Entry>,
-    written: Vec<Span>,
+    written_starts: Vec<u32>,
     ignored: HashMap<String, Vec<String>>,
 }
 
-/// `text` の中の範囲。
+/// 構築時の一時範囲。
 #[derive(Debug, Clone, Copy)]
 struct Span {
     start: u32,
@@ -36,10 +37,10 @@ impl Span {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct Entry {
-    key: Span,
-    written: Range<u32>,
+    key_start: u32,
+    written_start: u32,
 }
 
 /// 読み込んだ 1 行。`source` は渡された辞書の番号。
@@ -47,6 +48,132 @@ struct ParsedLine {
     key: Span,
     written: Range<u32>,
     source: usize,
+}
+
+/// 複数の辞書を 1 つずつ読み込みながら統合するためのビルダー。
+/// 全ファイルの生データを同時にメモリへ置かずに済む。
+#[derive(Default)]
+pub struct DictionaryBuilder {
+    raw_text: String,
+    lines: Vec<ParsedLine>,
+    parsed: Vec<Span>,
+    ignored: HashMap<String, Vec<String>>,
+    sources: usize,
+}
+
+impl DictionaryBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        self.push(&decode(bytes));
+    }
+
+    pub fn push(&mut self, dict: &str) {
+        let source = self.sources;
+        self.sources += 1;
+        let mut ignored_here: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut written_buf = Vec::new();
+        let mut ignored_buf = Vec::new();
+        for (key, rest) in dict
+            .lines()
+            .filter(|line| !line.starts_with(';'))
+            .filter_map(|line| line.split_once(" /"))
+            .filter(|(key, _)| !key.chars().any(char::is_control))
+        {
+            parse_line_into(rest, &mut written_buf, &mut ignored_buf);
+            if !written_buf.is_empty() {
+                let start = index(self.parsed.len());
+                self.parsed.extend(
+                    written_buf
+                        .iter()
+                        .map(|w| Span::push(&mut self.raw_text, w)),
+                );
+                self.lines.push(ParsedLine {
+                    key: Span::push(&mut self.raw_text, key),
+                    written: start..index(self.parsed.len()),
+                    source,
+                });
+            }
+            if !ignored_buf.is_empty() {
+                ignored_here.insert(key, std::mem::take(&mut ignored_buf));
+            }
+        }
+        for (key, words) in ignored_here {
+            let merged = self.ignored.entry(key.to_string()).or_default();
+            for word in words {
+                if !merged.contains(&word) {
+                    merged.push(word);
+                }
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> Dictionary {
+        if self.lines.is_empty() {
+            return Dictionary {
+                ignored: self.ignored,
+                ..Dictionary::default()
+            };
+        }
+        let raw = &self.raw_text;
+        self.lines.sort_by(|a, b| a.key.of(raw).cmp(b.key.of(raw)));
+
+        let mut key_text = String::with_capacity(raw.len() / 3);
+        let mut val_text = String::with_capacity(raw.len() * 2 / 3);
+        let mut entries = Vec::new();
+        let mut written_starts = Vec::with_capacity(self.parsed.len() + 1);
+        let mut seen_words: Vec<&str> = Vec::new();
+
+        for run in self.lines.chunk_by(|a, b| a.key.of(raw) == b.key.of(raw)) {
+            let key_start = index(key_text.len());
+            key_text.push_str(run[0].key.of(raw));
+            let written_start = index(written_starts.len());
+            seen_words.clear();
+
+            for (i, line) in run.iter().enumerate() {
+                if run
+                    .get(i + 1)
+                    .is_some_and(|next| next.source == line.source)
+                {
+                    continue;
+                }
+                for &span in &self.parsed[line.written.start as usize..line.written.end as usize] {
+                    let s = span.of(raw);
+                    let word = word_of(s);
+                    if !seen_words.contains(&word) {
+                        seen_words.push(word);
+                        written_starts.push(index(val_text.len()));
+                        val_text.push_str(s);
+                    }
+                }
+            }
+            entries.push(Entry {
+                key_start,
+                written_start,
+            });
+        }
+
+        // 末尾の番兵
+        entries.push(Entry {
+            key_start: index(key_text.len()),
+            written_start: index(written_starts.len()),
+        });
+        written_starts.push(index(val_text.len()));
+
+        key_text.shrink_to_fit();
+        val_text.shrink_to_fit();
+        entries.shrink_to_fit();
+        written_starts.shrink_to_fit();
+        Dictionary {
+            key_text,
+            val_text,
+            entries,
+            written_starts,
+            ignored: self.ignored,
+        }
+    }
 }
 
 /// UTF-8 として読めなければ EUC-JP として読む。SKK-JISYO.L などの配布物は EUC-JP。
@@ -69,91 +196,67 @@ impl Dictionary {
     /// 辞書を渡した順に読んで 1 つにする。同じ見出しの候補は、先の辞書の候補のあとに重複なく続ける。
     /// 重複した語の書き方 (注釈) は先の辞書のものを残す。1 つの辞書に同じ見出しの行が 2 つあれば、後の行を使う。
     pub fn merged<T: AsRef<str>>(texts: impl IntoIterator<Item = T>) -> Self {
-        let mut text = String::new();
-        let mut ignored: HashMap<String, Vec<String>> = HashMap::new();
-        let mut lines = Vec::new();
-        let mut parsed = Vec::new();
-        for (source, dict) in texts.into_iter().enumerate() {
-            let mut ignored_here = HashMap::new();
-            for (key, rest) in dict
-                .as_ref()
-                .lines()
-                .filter(|line| !line.starts_with(';'))
-                .filter_map(|line| line.split_once(" /"))
-                .filter(|(key, _)| !key.chars().any(char::is_control))
-            {
-                let line = parse_line(rest);
-                if !line.written.is_empty() {
-                    let start = index(parsed.len());
-                    parsed.extend(line.written.iter().map(|w| Span::push(&mut text, w)));
-                    lines.push(ParsedLine {
-                        key: Span::push(&mut text, key),
-                        written: start..index(parsed.len()),
-                        source,
-                    });
-                }
-                if !line.ignored.is_empty() {
-                    ignored_here.insert(key, line.ignored);
-                }
-            }
-            for (key, words) in ignored_here {
-                let merged = ignored.entry(key.to_string()).or_default();
-                for word in words {
-                    if !merged.contains(&word) {
-                        merged.push(word);
-                    }
-                }
+        let mut builder = DictionaryBuilder::new();
+        for dict in texts {
+            builder.push(dict.as_ref());
+        }
+        builder.finish()
+    }
+
+    fn entry_count(&self) -> usize {
+        self.entries.len().saturating_sub(1)
+    }
+
+    fn key_at(&self, i: usize) -> &str {
+        let start = self.entries[i].key_start as usize;
+        let end = self.entries[i + 1].key_start as usize;
+        &self.key_text[start..end]
+    }
+
+    fn written_at(&self, j: usize) -> &str {
+        let start = self.written_starts[j] as usize;
+        let end = self.written_starts[j + 1] as usize;
+        &self.val_text[start..end]
+    }
+
+    fn written_range(&self, i: usize) -> Range<usize> {
+        let start = self.entries[i].written_start as usize;
+        let end = self.entries[i + 1].written_start as usize;
+        start..end
+    }
+
+    fn find_entry(&self, key: &str) -> Option<usize> {
+        let mut lo = 0;
+        let mut hi = self.entry_count();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.key_at(mid).cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
             }
         }
-        lines.sort_by(|a, b| a.key.of(&text).cmp(b.key.of(&text)));
-        let mut entries = Vec::new();
-        let mut written: Vec<Span> = Vec::with_capacity(parsed.len());
-        for run in lines.chunk_by(|a, b| a.key.of(&text) == b.key.of(&text)) {
-            let start = written.len();
-            for (i, line) in run.iter().enumerate() {
-                if run
-                    .get(i + 1)
-                    .is_some_and(|next| next.source == line.source)
-                {
-                    continue;
-                }
-                for &span in &parsed[line.written.start as usize..line.written.end as usize] {
-                    let word = word_of(span.of(&text));
-                    if !written[start..]
-                        .iter()
-                        .any(|w| word_of(w.of(&text)) == word)
-                    {
-                        written.push(span);
-                    }
-                }
+        None
+    }
+
+    fn lower_bound(&self, prefix: &str) -> usize {
+        let mut lo = 0;
+        let mut hi = self.entry_count();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.key_at(mid) < prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
-            entries.push(Entry {
-                key: run[0].key,
-                written: index(start)..index(written.len()),
-            });
         }
-        text.shrink_to_fit();
-        entries.shrink_to_fit();
-        written.shrink_to_fit();
-        Self {
-            text,
-            entries,
-            written,
-            ignored,
-        }
+        lo
     }
 
     /// 見出しの候補の、辞書での書き方 (注釈を含む) を辞書の順に返す。
     fn written_of(&self, key: &str) -> impl Iterator<Item = &str> {
-        let found = self
-            .entries
-            .binary_search_by(|e| e.key.of(&self.text).cmp(key))
-            .ok();
-        let range = found.map_or(0..0, |i| {
-            let written = &self.entries[i].written;
-            written.start as usize..written.end as usize
-        });
-        self.written[range].iter().map(|span| span.of(&self.text))
+        let range = self.find_entry(key).map_or(0..0, |i| self.written_range(i));
+        range.map(|j| self.written_at(j))
     }
 
     /// 見出しの候補を辞書の順に、注釈を除いて返す。
@@ -166,21 +269,18 @@ impl Dictionary {
         &'a self,
         prefix: &'a str,
     ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let count = self.entry_count();
         let start = if prefix.is_empty() {
-            self.entries.len()
+            count
         } else {
-            self.entries
-                .partition_point(|e| e.key.of(&self.text) < prefix)
+            self.lower_bound(prefix)
         };
-        self.entries[start..]
-            .iter()
-            .take_while(move |e| e.key.of(&self.text).starts_with(prefix))
-            .flat_map(move |e| {
-                let key = e.key.of(&self.text);
-                let range = e.written.start as usize..e.written.end as usize;
-                self.written[range]
-                    .iter()
-                    .map(move |span| (key, word_of(span.of(&self.text))))
+        (start..count)
+            .take_while(move |&i| self.key_at(i).starts_with(prefix))
+            .flat_map(move |i| {
+                let key = self.key_at(i);
+                self.written_range(i)
+                    .map(move |j| (key, word_of(self.written_at(j))))
             })
     }
 
@@ -259,11 +359,11 @@ pub fn add_entry(text: &str, section: Section, key: &str, word: &str) -> Option<
                     items.push(item.to_string());
                 }
             }
-            lines[index] = line_of(key, &items);
+            lines[index] = Cow::Owned(line_of(key, &items));
         }
         None => insert_line(&mut lines, section, line_of(key, &[word.to_string()])),
     }
-    Some(join_lines(lines))
+    Some(join_lines(&lines, text.len() + key.len() + word.len() + 8))
 }
 
 /// SKK 辞書のテキストから、見出し `key` の語 `word` を送りがなブロックの中も含めて除いたテキストを返す。
@@ -324,32 +424,34 @@ pub fn purge_entry(
         (Some(i), true) => {
             lines.remove(i);
         }
-        (Some(i), false) => lines[i] = line_of(key, &kept),
+        (Some(i), false) => lines[i] = Cow::Owned(line_of(key, &kept)),
         (None, _) => insert_line(&mut lines, section, line_of(key, &kept)),
     }
-    Some(join_lines(lines))
+    Some(join_lines(&lines, text.len() + 64))
 }
 
-fn lines_of(text: &str) -> Vec<String> {
+fn lines_of(text: &str) -> Vec<Cow<'_, str>> {
     if text.is_empty() {
-        [";; -*- coding: utf-8 -*-", OKURI_ARI, OKURI_NASI]
-            .map(String::from)
-            .to_vec()
+        vec![
+            Cow::Borrowed(";; -*- coding: utf-8 -*-"),
+            Cow::Borrowed(OKURI_ARI),
+            Cow::Borrowed(OKURI_NASI),
+        ]
     } else {
-        text.lines().map(String::from).collect()
+        text.lines().map(Cow::Borrowed).collect()
     }
 }
 
-fn insert_line(lines: &mut Vec<String>, section: Section, line: String) {
+fn insert_line(lines: &mut Vec<Cow<'_, str>>, section: Section, line: String) {
     let header = match section {
         Section::OkuriAri => OKURI_ARI,
         Section::OkuriNasi => OKURI_NASI,
     };
     let at = lines
         .iter()
-        .position(|l| l == header)
+        .position(|l| l.as_ref() == header)
         .map_or(lines.len(), |i| i + 1);
-    lines.insert(at, line);
+    lines.insert(at, Cow::Owned(line));
 }
 
 fn items_of(rest: &str) -> impl Iterator<Item = &str> {
@@ -357,12 +459,23 @@ fn items_of(rest: &str) -> impl Iterator<Item = &str> {
 }
 
 fn line_of(key: &str, items: &[String]) -> String {
-    format!("{key} /{}/", items.join("/"))
+    let cap = key.len() + 3 + items.iter().map(|s| s.len() + 1).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push_str(key);
+    out.push_str(" /");
+    for item in items {
+        out.push_str(item);
+        out.push('/');
+    }
+    out
 }
 
-fn join_lines(lines: Vec<String>) -> String {
-    let mut out = lines.join("\n");
-    out.push('\n');
+fn join_lines(lines: &[Cow<'_, str>], cap: usize) -> String {
+    let mut out = String::with_capacity(cap);
+    for line in lines {
+        out.push_str(line);
+        out.push('\n');
+    }
     out
 }
 
@@ -379,16 +492,9 @@ fn annotation_of(written: &str) -> Option<&str> {
     (!note.is_empty() && !note.starts_with('*')).then_some(note)
 }
 
-struct Line<'a> {
-    written: Vec<&'a str>,
-    ignored: Vec<String>,
-}
-
-fn parse_line(rest: &str) -> Line<'_> {
-    let mut line = Line {
-        written: Vec::new(),
-        ignored: Vec::new(),
-    };
+fn parse_line_into<'a>(rest: &'a str, written: &mut Vec<&'a str>, ignored: &mut Vec<String>) {
+    written.clear();
+    ignored.clear();
     let mut in_okuri_block = false;
     for item in rest.split('/') {
         // 送りありエントリの `[る/図/]` は送りがなごとの候補の重複なので読み飛ばす
@@ -404,8 +510,7 @@ fn parse_line(rest: &str) -> Line<'_> {
             continue;
         }
         if let Some(args) = ignore_args(item) {
-            line.ignored
-                .extend(args.iter().map(|a| word_of(a).to_string()));
+            ignored.extend(args.iter().map(|a| word_of(a).to_string()));
             continue;
         }
         let word = word_of(item);
@@ -413,9 +518,8 @@ fn parse_line(rest: &str) -> Line<'_> {
         if word.is_empty() || word.starts_with('(') || item.chars().any(char::is_control) {
             continue;
         }
-        line.written.push(item);
+        written.push(item);
     }
-    line
 }
 
 // 引数は Emacs Lisp の文字列で、ddskk は `;` を `\073` のようにエスケープして書く

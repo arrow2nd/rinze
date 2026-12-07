@@ -3,6 +3,7 @@
 //! Neovim のプラグインは Lua で同じ規則を持ち、`tests/fixtures/default_socket.json` の表で一致を確かめる。
 
 pub mod frame;
+pub mod msgpack;
 
 use std::ffi::OsString;
 use std::io;
