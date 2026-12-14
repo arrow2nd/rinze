@@ -198,6 +198,9 @@ function M.settle(key_name)
   end
   list.undo_preview()
   require('blink.cmp').hide()
+  if key_name == 'ctrl-t' then
+    return false
+  end
   hooks.choose(item.data.version, item.data.word)
   return key_name == 'enter'
 end

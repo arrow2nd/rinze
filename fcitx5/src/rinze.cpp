@@ -114,6 +114,9 @@ std::string rinzeKey(const Key &key) {
         case FcitxKey_j:
         case FcitxKey_J:
             return "ctrl-j";
+        case FcitxKey_t:
+        case FcitxKey_T:
+            return "ctrl-t";
         case FcitxKey_k:
         case FcitxKey_K:
             return "ctrl-k";
@@ -212,6 +215,7 @@ private:
     InputContext &ic_;
     ClientPtr client_;
     ResponsePtr shown_;
+    std::unique_ptr<fcitx::EventSourceTime> translationTimer_;
     std::optional<RinzeMode> mode_;
     bool passthrough_ = false;
     fcitx::KeySym shift_ = FcitxKey_None;
@@ -519,6 +523,10 @@ public:
             return;
         }
         auto name = rinzeKey(key);
+        // ISO_Left_Tab は正規化で Shift の情報が落ちる場合がある。
+        if (name == "tab" && event.rawKey().sym() == FcitxKey_ISO_Left_Tab) {
+            name = "shift-tab";
+        }
         if (s->predicting() && name == "ctrl-j") {
             name = "tab";
         } else if (name == "ctrl-k") {
@@ -570,6 +578,8 @@ public:
     }
 
     // rinzed の起動を待つ間、待ち受けを始めたか起動に失敗したかを確かめ、打鍵の無いうちに表示を直す
+    fcitx::EventLoop &eventLoop() { return instance_->eventLoop(); }
+
     void watchStartup(InputContext &ic) {
         waiting_ = ic.watch();
         if (startupTimer_) {
@@ -741,6 +751,23 @@ RinzeState::RinzeState(RinzeEngine &engine, InputContext &ic)
 
 void RinzeState::updateCachedState() {
     shift_ = FcitxKey_None;
+    if (shown_ && rinze_response_translating(shown_.get())) {
+        constexpr uint64_t interval = 80000;
+        if (!translationTimer_) {
+            translationTimer_ = engine_.eventLoop().addTimeEvent(
+                CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + interval, 0,
+                [this](fcitx::EventSourceTime *, uint64_t) {
+                    if (ic_.hasFocus() && shown_ && rinze_response_translating(shown_.get())) {
+                        press("translation-poll");
+                    }
+                    return true;
+                });
+        }
+        translationTimer_->setNextInterval(interval);
+        translationTimer_->setOneShot();
+    } else if (translationTimer_) {
+        translationTimer_->setEnabled(false);
+    }
     if (!shown_) {
         mode_ = std::nullopt;
         passthrough_ = false;

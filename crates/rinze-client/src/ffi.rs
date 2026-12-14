@@ -81,6 +81,7 @@ struct CandidateFfi {
 
 pub struct RinzeResponse {
     handled: bool,
+    translating: bool,
     passthrough: bool,
     idle: bool,
     mode: RinzeMode,
@@ -219,6 +220,7 @@ impl From<Response> for RinzeResponse {
         });
         RinzeResponse {
             handled: response.handled,
+            translating: response.translating,
             passthrough: response.passthrough,
             idle,
             mode: response.mode.into(),
@@ -348,7 +350,7 @@ fn request(
     })
 }
 
-/// `key` は rinzed のキーの名前 (1 文字か `space` `enter` `backspace` `ctrl-g` `ctrl-j` `ctrl-q`)。
+/// `key` は rinzed のキーの名前 (1 文字か `space` `enter` `backspace` `ctrl-g` `ctrl-j` `ctrl-q` `ctrl-t` `translation-poll`)。
 /// `surrounding` は入力先のカーソルの前後の文字列、`cursor` はその中のカーソルの位置 (文字数)。取れなければ `surrounding` に NULL を渡す。
 /// 失敗すると NULL を返し、理由は `rinze_client_failure` で読む。
 #[unsafe(no_mangle)]
@@ -482,6 +484,12 @@ fn read<T: Copy>(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_handled(response: *const RinzeResponse) -> bool {
     read(response, false, |r| r.handled)
+}
+
+/// 翻訳が完了するまで translation-poll を送る。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rinze_response_translating(response: *const RinzeResponse) -> bool {
+    read(response, false, |r| r.translating)
 }
 
 /// true の間 (ASCII モード) は `ctrl-j` 以外のキーを rinzed に送らずアプリに渡してよい。

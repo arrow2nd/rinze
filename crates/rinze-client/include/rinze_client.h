@@ -70,7 +70,7 @@ RinzeClient *rinze_client_new(const RinzeService *service);
 
 void rinze_client_free(RinzeClient *client);
 
-// `key` は rinzed のキーの名前 (1 文字か `space` `enter` `backspace` `ctrl-g` `ctrl-j` `ctrl-q`)。
+// `key` は rinzed のキーの名前 (1 文字か `space` `enter` `backspace` `ctrl-g` `ctrl-j` `ctrl-q` `ctrl-t` `translation-poll`)。
 // `surrounding` は入力先のカーソルの前後の文字列、`cursor` はその中のカーソルの位置 (文字数)。取れなければ `surrounding` に NULL を渡す。
 // 失敗すると NULL を返し、理由は `rinze_client_failure` で読む。
 RinzeResponse *rinze_client_key(RinzeClient *client,
@@ -100,6 +100,9 @@ void rinze_response_free(RinzeResponse *response);
 
 // false なら、`commit` を確定したあと元のキーをアプリにそのまま渡す。
 bool rinze_response_handled(const RinzeResponse *response);
+
+// 翻訳が完了するまで translation-poll を送る。
+bool rinze_response_translating(const RinzeResponse *response);
 
 // true の間 (ASCII モード) は `ctrl-j` 以外のキーを rinzed に送らずアプリに渡してよい。
 bool rinze_response_passthrough(const RinzeResponse *response);

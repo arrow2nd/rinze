@@ -25,7 +25,9 @@ wait_for_socket() {
   return 1
 }
 
-"$rinzed" --socket "$dir/t.sock" --user-dict "$dir/t-user.jisyo" --history "$dir/t-history.tsv" 2>"$dir/t-rinzed.log" &
+mkdir -p "$dir/config/rinze"
+printf '[translation]\nport = 8000\n' > "$dir/config/rinze/config.toml"
+XDG_CONFIG_HOME=$dir/config XDG_STATE_HOME=$dir/state "$rinzed" --socket "$dir/t.sock" --user-dict "$dir/t-user.jisyo" --history "$dir/t-history.tsv" 2>"$dir/t-rinzed.log" &
 typing_rinzed=$!
 wait_for_socket "$dir/t.sock"
 

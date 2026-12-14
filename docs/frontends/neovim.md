@@ -37,3 +37,7 @@ vim.o.statusline = "%f %{v:lua.require'rinze'.status()}"
 ## 予測候補の選択
 
 Neovim では Shift 単独の押下と解除を取得できない。独自フロートの表示中は `C-j` / `C-k` または `Tab` / `Shift-Tab` を使う。blink.cmp のメニューでは補完側の操作に従う。
+
+## 文の翻訳
+
+[設定と入力例](../usage/translation.md)に従って llama-server を起動する。かな入力中の `C-t` はインデントの代わりに翻訳に使う。Shift 単押しは取得できない。下書きでは blink.cmp 連携時も独自の予測一覧を使う。

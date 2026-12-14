@@ -43,3 +43,7 @@ Firefox のように未確定文字列を含んだ surrounding text を返すア
 ## 予測候補の選択
 
 [予測候補](../usage/typing.md)の表示中は Shift を単独で押して離すと次を選ぶ。修飾キーのイベントが届かない環境では `C-j` / `C-k` または `Tab` / `Shift-Tab` を使う。
+
+## 文の翻訳
+
+[設定と入力例](../usage/translation.md)に従って llama-server を起動する。かな入力に切り替えてから `C-t` を押す。入力欄のフォーカスを外すと下書きを破棄する。

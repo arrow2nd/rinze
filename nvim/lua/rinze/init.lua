@@ -290,6 +290,7 @@ local KEYS = {
   { '<C-q>', 'ctrl-q' },
   { '<C-j>', 'ctrl-j' },
   { '<C-k>', 'ctrl-k' },
+  { '<C-t>', 'ctrl-t' },
 }
 for byte = 33, 126 do
   local c = string.char(byte)
@@ -397,7 +398,7 @@ local function key_wanted(session, key)
   if key.name == 'ctrl-k' then
     return session.predicting
   end
-  local delegated_to_blink = session.blink and (key.name == 'tab' or key.name == 'shift-tab')
+  local delegated_to_blink = session.blink and not session.drafting and (key.name == 'tab' or key.name == 'shift-tab')
   return key.name == KAKUTEI or (not session.passthrough and not delegated_to_blink)
 end
 
@@ -446,11 +447,33 @@ local function follow_mode(session, res)
   end
 end
 
+local function poll_translation(session, res, render)
+  session.pending = res.translating and res or nil
+  if res.translating then
+    local chan = session.chan
+    vim.defer_fn(function()
+      if
+        session.pending ~= res
+        or session.chan ~= chan
+        or not session.enabled
+        or not session.surface.accepts_keys()
+      then
+        return
+      end
+      local ok, next_res = pcall(request, session, 'key', 'translation-poll', '')
+      if ok and session.pending == res then
+        render(session, next_res)
+      end
+    end, 80)
+  end
+end
+
 local function show(session, res, left_after_commit)
   session.preedit = res.preedit
   session.surface.show_preedit(session, res.preedit)
-  local predictions = not session.blink and res.predictions or nil
-  if session.predicting ~= present(predictions) then
+  local predictions = (not session.blink or res.drafting) and res.predictions or nil
+  if session.predicting ~= present(predictions) or session.drafting ~= res.drafting then
+    session.drafting = res.drafting
     session.predicting = present(predictions)
     sync(session)
   end
@@ -458,8 +481,12 @@ local function show(session, res, left_after_commit)
   session.surface.redraw()
   follow_mode(session, res)
   if session.blink then
+    if res.drafting then
+      res.reading = nil
+    end
     session.blink.update(res, left_after_commit)
   end
+  poll_translation(session, res, show)
 end
 
 local function pass_through(session, key, commit)

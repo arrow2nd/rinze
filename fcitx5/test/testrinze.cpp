@@ -244,6 +244,20 @@ void typing(Instance *instance) {
     t.press("Control+g");
     t.press("Control+g");
 
+    FCITX_ASSERT(t.press("Control+t"));
+    t.type("Asi");
+    FCITX_ASSERT(t.press("Tab"));
+    FCITX_ASSERT(t.preedit() == "[JA → EN] ▼明日") << t.preedit();
+    FCITX_ASSERT(t.press("Return"));
+    FCITX_ASSERT(t.press("Tab"));
+    FCITX_ASSERT(t.preedit() == "[JA → KO] 明日") << t.preedit();
+    t.press("Shift_L");
+    FCITX_ASSERT(t.press(Key(FcitxKey_ISO_Left_Tab)));
+    t.press(Key("Shift_L"), true);
+    FCITX_ASSERT(t.preedit() == "[JA → EN] 明日") << t.preedit();
+    FCITX_ASSERT(t.press("Control+g"));
+    FCITX_ASSERT(t.preedit().empty());
+
     // 次の文字で確定し、その文字はかなとして打つ
     t.type("Asita");
     t.press("space");

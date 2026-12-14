@@ -37,6 +37,7 @@ expect(key(KeyCode.tab, "\t"), "tab", "Tab")
 expect(key(KeyCode.tab, "\u{19}", ignoring: "\t", .shift), "shift-tab", "Shift-Tab")
 
 // Ctrl の組み合わせ
+expect(key(17, "\u{14}", ignoring: "t", .control), "ctrl-t", "C-t")
 expect(key(40, "\u{b}", ignoring: "k", .control), "ctrl-k", "C-k")
 expect(key(38, "\n", ignoring: "j", .control), "ctrl-j", "C-j")
 expect(key(5, "\u{7}", ignoring: "g", .control), "ctrl-g", "C-g")

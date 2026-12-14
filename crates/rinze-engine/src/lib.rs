@@ -386,7 +386,48 @@ impl Input {
     }
 }
 
+/// 翻訳できる入力範囲。候補一覧や辞書登録などでは範囲を決めない。
+pub enum TranslationSource {
+    Idle,
+    Japanese(String),
+    Abbrev(String),
+}
+
 impl Session {
+    pub fn translation_source(&self) -> Option<TranslationSource> {
+        let Input::Kana(kana) = &self.input else {
+            return Some(TranslationSource::Idle);
+        };
+        match &kana.phase {
+            Phase::Direct { roman } if roman.is_empty() => Some(TranslationSource::Idle),
+            Phase::Midashi { roman, pred, .. }
+                if pred.selected.is_some()
+                    || roman.is_empty()
+                    || !roman.peek_flush().is_empty() =>
+            {
+                pred.selected
+                    .and_then(|i| pred.items.get(i))
+                    .map(|item| item.word.clone())
+                    .or_else(|| kana.reading())
+                    .map(TranslationSource::Japanese)
+            }
+            Phase::Abbrev { text } => Some(TranslationSource::Abbrev(text.clone())),
+            Phase::Henkan {
+                conv,
+                trailing_roman,
+            } if conv.inline_word().is_some() && trailing_roman.is_empty() => {
+                Some(TranslationSource::Japanese(conv.displayed(kana.script)))
+            }
+            _ => None,
+        }
+    }
+
+    /// 表示を更新し、更新前の補完候補を無効にする。
+    pub fn refresh(&mut self, converter: &dyn Converter) -> Response {
+        self.version += 1;
+        self.response(true, String::new(), Some(converter))
+    }
+
     fn with_registration_depth(registration_depth: usize) -> Self {
         Self {
             registration_depth,

@@ -429,6 +429,13 @@ check('予測中の C-k で前を選ぶ', snaps[2].preedit, '▼明日')
 _, snaps = type_into({ '駅で友達に' }, 'AATt' .. position_snapshot .. '<CR>')
 check('別の文脈では選び直した候補に引っぱられない', snaps[1].preedit, '▼会っt')
 
+text, snaps =
+  type_into({ '既存' }, 'A<C-t>Asi<C-j>' .. snapshot .. '<CR>ha<Tab>' .. snapshot .. '<S-Tab>lAI<C-j>desu.<CR>')
+check('下書き内でも予測を選べる', snaps[1].preedit, '[JA → EN] ▼明日')
+check('翻訳先の変更で原文を保つ', snaps[2].preedit, '[JA → KO] 明日は')
+check('原文確定まで既存の行を変更しない', snaps[2].buffer, '既存')
+check('英字を含めて原文を一度だけ挿入する', text, '既存明日はAIです。')
+
 if failures > 0 then
   print(failures .. ' 件失敗')
   os.exit(1)

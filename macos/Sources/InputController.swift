@@ -27,6 +27,7 @@ final class RinzeInputController: IMKInputController {
     private var marked = false
     private var shiftKey: UInt16?
     private var active = false
+    private var translationTimer: Timer?
     private var startupTimer: Timer?
     private var modeTimer: Timer?
 
@@ -37,6 +38,7 @@ final class RinzeInputController: IMKInputController {
     }
 
     deinit {
+        translationTimer?.invalidate()
         startupTimer?.invalidate()
         modeTimer?.invalidate()
         rinze_response_free(shown)
@@ -45,12 +47,21 @@ final class RinzeInputController: IMKInputController {
 
     private func updateCachedState() {
         shiftKey = nil
+        translationTimer?.invalidate()
         guard let shown else {
             mode = nil
             passthrough = false
             idle = true
             showsCandidates = false
             return
+        }
+        if rinze_response_translating(shown) {
+            translationTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: false) {
+                [weak self] _ in
+                guard let self, self.active, let current = self.shown,
+                    rinze_response_translating(current) else { return }
+                _ = self.press("translation-poll")
+            }
         }
         mode = rinze_response_mode(shown)
         passthrough = rinze_response_passthrough(shown)

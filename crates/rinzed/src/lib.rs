@@ -1,8 +1,8 @@
-//! 常駐プロセス。システム辞書 (複数を合わせたもの) と zenz を 1 つずつ持ち、接続ごとに [`Session`] を作って msgpack-rpc で応答する。
+//! 常駐プロセス。システム辞書 (複数を合わせたもの) と zenz を 1 つずつ持ち、接続ごとに [`rinze_engine::Session`] を作って msgpack-rpc で応答する。
 //!
 //! メソッド:
 //! - `key(key: string, left_context: string) -> response`
-//!   `key` は 1 文字か `space` `enter` `backspace` `ctrl-g` `ctrl-j` `ctrl-q`。
+//!   `key` は 1 文字か `space` `enter` `backspace` `ctrl-g` `ctrl-j` `ctrl-q` `ctrl-t` `translation-poll`。
 //! - `flush([mode: string]) -> response` 入力途中のものを表示どおりに確定する。`mode` を渡せばそのモードへ切り替え、省けばモードを変えない。
 //! - `discard([mode: string]) -> response` 入力途中のものを確定せずに捨てる。学習にも記録しない。`mode` を渡せばそのモードへ切り替え、省けばモードを変えない。
 //! - `reset() -> response` `flush` したうえで、モードをひらがなに戻す。
@@ -20,6 +20,8 @@
 mod file;
 pub mod history;
 pub mod learning;
+mod plamo;
+mod translation;
 pub mod user_dict;
 mod worker;
 
@@ -32,7 +34,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use history::History;
 use rinze_dict::{Dictionary, DictionaryBuilder};
-use rinze_engine::{Converter, Key, Midashi, Mode, Pick, Query, Response, Session};
+use rinze_engine::{Converter, Key, Midashi, Mode, Pick, Query, Response};
 use rinze_socket::msgpack as mp;
 use rinze_zenz::Zenz;
 use rmpv::Value;
@@ -520,35 +522,44 @@ fn now_millis() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-struct SharedConverter<'a>(&'a Backend);
+struct SharedConverter<'a> {
+    backend: &'a Backend,
+    read_only: bool,
+}
 
 impl Converter for SharedConverter<'_> {
     fn candidates(&mut self, query: &Query) -> Vec<String> {
-        self.0.candidates(query)
+        self.backend.candidates(query)
     }
 
     fn generate(&mut self, query: &Query) -> Vec<String> {
-        self.0.generate(query)
+        self.backend.generate(query)
     }
 
     fn register(&mut self, midashi: &Midashi, word: &str) {
-        self.0.register(midashi, word)
+        if !self.read_only {
+            self.backend.register(midashi, word)
+        }
     }
 
     fn purge(&mut self, midashi: &Midashi, word: &str) {
-        self.0.purge(midashi, word)
+        if !self.read_only {
+            self.backend.purge(midashi, word)
+        }
     }
 
     fn committed(&mut self, query: &Query, word: &str, pick: Pick) {
-        self.0.committed(query, word, pick)
+        if !self.read_only {
+            self.backend.committed(query, word, pick)
+        }
     }
 
     fn annotation(&self, midashi: &Midashi, word: &str) -> Option<String> {
-        self.0.annotation(midashi, word)
+        self.backend.annotation(midashi, word)
     }
 
     fn predict(&mut self, left_context: &str, reading: &str) -> Vec<(String, String)> {
-        self.0.predict(left_context, reading)
+        self.backend.predict(left_context, reading)
     }
 }
 
@@ -556,7 +567,7 @@ impl Converter for SharedConverter<'_> {
 pub fn serve(stream: UnixStream, backend: &Backend) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = BufWriter::new(stream);
-    let mut session = Session::default();
+    let mut session = translation::Input::default();
     let mut frame = Vec::new();
     while rinze_socket::frame::read_frame(
         &mut reader,
@@ -583,25 +594,39 @@ pub fn serve(stream: UnixStream, backend: &Backend) -> io::Result<()> {
 
 #[allow(clippy::large_enum_variant)]
 enum DispatchResult {
-    Response(Response),
-    Lookup { words: Vec<String>, key: String },
+    Response {
+        response: Response,
+        translating: bool,
+        drafting: bool,
+    },
+    Lookup {
+        words: Vec<String>,
+        key: String,
+    },
 }
 
 fn dispatch(
-    session: &mut Session,
+    input: &mut translation::Input,
     backend: &Backend,
     method: &str,
     params: &Value,
 ) -> Result<DispatchResult, String> {
     let params = params.as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let converter = &mut SharedConverter(backend);
+    let converter = &mut SharedConverter {
+        backend,
+        read_only: input.drafting(),
+    };
+    let session = &mut input.session;
     let response = match method {
         "key" => {
             let [key, left] = params else {
                 return Err("key は (key, left_context) を受け取る".into());
             };
-            let key = parse_key(key.as_str().unwrap_or(""))?;
-            session.handle(key, left.as_str().unwrap_or(""), converter)
+            input.key(
+                key.as_str().unwrap_or(""),
+                left.as_str().unwrap_or(""),
+                converter,
+            )?
         }
         "flush" => match params {
             [] => session.flush(converter),
@@ -640,7 +665,16 @@ fn dispatch(
         }
         _ => return Err(format!("未知のメソッド: {method}")),
     };
-    Ok(DispatchResult::Response(response))
+    let response = match method {
+        "key" => response,
+        "choose" => input.capture(response),
+        _ => input.finish(response, method == "discard"),
+    };
+    Ok(DispatchResult::Response {
+        response,
+        translating: input.waiting(),
+        drafting: input.drafting(),
+    })
 }
 
 fn write_rpc_reply(
@@ -657,9 +691,13 @@ fn write_rpc_reply(
         rmpv::encode::write_value(w, msgid).map_err(io::Error::other)?;
     }
     match result {
-        Ok(DispatchResult::Response(r)) => {
+        Ok(DispatchResult::Response {
+            response: r,
+            translating: waiting,
+            drafting,
+        }) => {
             mp::write_nil(w)?;
-            write_response(w, &r)
+            write_response(w, &r, waiting, drafting)
         }
         Ok(DispatchResult::Lookup { words, key }) => {
             mp::write_nil(w)?;
@@ -682,8 +720,17 @@ fn write_rpc_reply(
     }
 }
 
-fn write_response(w: &mut impl Write, r: &Response) -> io::Result<()> {
-    mp::write_map_len(w, 11)?;
+fn write_response(
+    w: &mut impl Write,
+    r: &Response,
+    waiting: bool,
+    drafting: bool,
+) -> io::Result<()> {
+    mp::write_map_len(w, 13)?;
+    mp::write_str(w, "translating")?;
+    mp::write_bool(w, waiting)?;
+    mp::write_str(w, "drafting")?;
+    mp::write_bool(w, drafting)?;
 
     mp::write_str(w, "handled")?;
     mp::write_bool(w, r.handled)?;
