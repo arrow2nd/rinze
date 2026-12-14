@@ -40,3 +40,7 @@ macOS 環境では InputMethodKit ベースの入力メソッド（`rinze.app`�
 | `debug` | 打鍵ごとに左文脈の取得状況と内容をパネルに表示する（真偽値） |
 
 接続エラーなどのログは `NSLog` に出力されるため、`log stream --predicate 'process == "rinze"'` で確認できる。
+
+## 予測候補の選択
+
+[予測候補](../usage/typing.md)の表示中は Shift を単独で押して離すと次を選ぶ。修飾キーのイベントが届かない環境では `C-j` / `C-k` または `Tab` / `Shift-Tab` を使う。

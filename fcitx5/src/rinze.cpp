@@ -114,6 +114,9 @@ std::string rinzeKey(const Key &key) {
         case FcitxKey_j:
         case FcitxKey_J:
             return "ctrl-j";
+        case FcitxKey_k:
+        case FcitxKey_K:
+            return "ctrl-k";
         case FcitxKey_q:
         case FcitxKey_Q:
             return "ctrl-q";
@@ -178,6 +181,26 @@ public:
     std::optional<RinzeMode> mode() const { return mode_; }
     bool passthrough() const { return passthrough_; }
     bool idle() const { return idle_; }
+    bool predicting() const {
+        return shown_ && rinze_response_prediction_count(shown_.get()) > 0;
+    }
+
+    bool shiftTap(const Key &key, bool release) {
+        auto held = shift_;
+        shift_ = FcitxKey_None;
+        auto sym = key.sym();
+        if (!predicting() || (sym != FcitxKey_Shift_L && sym != FcitxKey_Shift_R)) {
+            return false;
+        }
+        if (release) {
+            return held == sym;
+        }
+        if (held == FcitxKey_None && !(key.states() & KeyState::SimpleMask)) {
+            shift_ = sym;
+        }
+        return false;
+    }
+
     bool showsCandidates() const { return showsCandidates_; }
 
 private:
@@ -191,6 +214,7 @@ private:
     ResponsePtr shown_;
     std::optional<RinzeMode> mode_;
     bool passthrough_ = false;
+    fcitx::KeySym shift_ = FcitxKey_None;
     bool idle_ = true;
     bool showsCandidates_ = false;
     bool hasPreedit_ = false;
@@ -390,6 +414,30 @@ public:
                     state(ic)->restoreNotice();
                 }
             });
+        // fcitx5 の既定の入力メソッド切替が Shift を処理する前に単押しを判定する。
+        shiftWatcher_ = instance_->watchEvent(
+            fcitx::EventType::InputContextKeyEvent, fcitx::EventWatcherPhase::PreInputMethod,
+            [this](fcitx::Event &event) {
+                auto &key = static_cast<fcitx::KeyEvent &>(event);
+                auto *ic = key.inputContext();
+                if (instance_->inputMethodEngine(ic) != this) {
+                    return;
+                }
+                auto *s = state(ic);
+                bool tap = s->shiftTap(key.key(), key.isRelease());
+                const auto caps = ic->capabilityFlags();
+                if (!s->predicting() || caps.test(CapabilityFlag::Password) ||
+                    caps.test(CapabilityFlag::Sensitive) || direct(*ic)) {
+                    return;
+                }
+                auto sym = key.key().sym();
+                if (sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R) {
+                    key.filter();
+                    if (tap) {
+                        s->press("tab");
+                    }
+                }
+            });
     }
 
     RinzeState *state(InputContext *ic) { return ic->propertyFor(&factory_); }
@@ -460,6 +508,7 @@ public:
     void keyEvent(const fcitx::InputMethodEntry &,
                   fcitx::KeyEvent &event) override {
         const auto &key = event.key();
+        auto *s = state(event.inputContext());
         if (event.isRelease() || key.isModifier()) {
             return;
         }
@@ -469,8 +518,12 @@ public:
             direct(*event.inputContext())) {
             return;
         }
-        auto *s = state(event.inputContext());
         auto name = rinzeKey(key);
+        if (s->predicting() && name == "ctrl-j") {
+            name = "tab";
+        } else if (name == "ctrl-k") {
+            name = s->predicting() ? "shift-tab" : "";
+        }
         if (s->passthrough() && name != "ctrl-j") {
             return;
         }
@@ -659,6 +712,7 @@ private:
     std::unique_ptr<fcitx::EventSourceTime> startupTimer_;
     fcitx::TrackableObjectReference<InputContext> waiting_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> panelWatcher_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> shiftWatcher_;
 };
 
 std::string RinzeModeAction::shortText(InputContext *ic) const {
@@ -686,6 +740,7 @@ RinzeState::RinzeState(RinzeEngine &engine, InputContext &ic)
     : engine_(engine), ic_(ic), client_(rinze_client_new(engine.service())) {}
 
 void RinzeState::updateCachedState() {
+    shift_ = FcitxKey_None;
     if (!shown_) {
         mode_ = std::nullopt;
         passthrough_ = false;

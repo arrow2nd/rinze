@@ -33,3 +33,7 @@ vim.o.statusline = "%f %{v:lua.require'rinze'.status()}"
 既定のソケットパスは Linux で `$XDG_RUNTIME_DIR/rinze.sock`（未設定時はキャッシュディレクトリ配下）、macOS で `~/Library/Caches/rinze/rinze.sock` を使用する。macOS で `$TMPDIR` を避けているのは、`nix develop` 等でプロセスごとに値が変わり、同じユーザー間でもソケットを共有できなくなるためである。
 
 複数の Neovim インスタンスや他フロントエンドから同時に起動されても、`rinzed` はロックファイルによる排他制御で常に 1 プロセスのみが常駐する。また、プラグインは応答のみを読む片方向通信を採用しており、ソケット経由で Neovim API を呼ばれない安全設計となっている。
+
+## 予測候補の選択
+
+Neovim では Shift 単独の押下と解除を取得できない。独自フロートの表示中は `C-j` / `C-k` または `Tab` / `Shift-Tab` を使う。blink.cmp のメニューでは補完側の操作に従う。

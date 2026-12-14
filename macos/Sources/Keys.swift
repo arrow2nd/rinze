@@ -22,6 +22,7 @@ func keyName(
         switch charactersIgnoringModifiers?.lowercased() {
         case "g": return "ctrl-g"
         case "j": return "ctrl-j"
+        case "k": return "ctrl-k"
         case "q": return "ctrl-q"
         default: return nil
         }

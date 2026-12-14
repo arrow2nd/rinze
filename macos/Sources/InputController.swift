@@ -25,6 +25,7 @@ final class RinzeInputController: IMKInputController {
     private var diagnosis = ""
     private var modeFlash = ""
     private var marked = false
+    private var shiftKey: UInt16?
     private var active = false
     private var startupTimer: Timer?
     private var modeTimer: Timer?
@@ -43,6 +44,7 @@ final class RinzeInputController: IMKInputController {
     }
 
     private func updateCachedState() {
+        shiftKey = nil
         guard let shown else {
             mode = nil
             passthrough = false
@@ -56,13 +58,31 @@ final class RinzeInputController: IMKInputController {
         showsCandidates = rinze_response_candidate_count(shown) > 0
     }
 
+    override func recognizedEvents(_ sender: Any!) -> Int {
+        Int(NSEvent.EventTypeMask([.keyDown, .flagsChanged]).rawValue)
+    }
+
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-        guard let event, event.type == .keyDown, !IsSecureEventInputEnabled(),
+        let held = shiftKey
+        shiftKey = nil
+        guard let event, !IsSecureEventInputEnabled(),
             !Service.shared.directApps.contains(app)
         else {
             return false
         }
+        let predicting = shown.map { rinze_response_prediction_count($0) > 0 } ?? false
+        if event.type == .flagsChanged {
+            guard predicting, [56, 60].contains(event.keyCode) else { return false }
+            let flags = event.modifierFlags.intersection([.shift, .control, .command, .option, .function])
+            if held == nil && flags == .shift {
+                shiftKey = event.keyCode
+            }
+            return held == event.keyCode && flags.isEmpty && press("tab")
+        }
+        guard event.type == .keyDown else { return false }
         var name = keyName(event)
+        if predicting && name == "ctrl-j" { name = "tab" }
+        if name == "ctrl-k" { name = predicting ? "shift-tab" : nil }
         if passthrough && name != "ctrl-j" {
             return false
         }
@@ -99,6 +119,7 @@ final class RinzeInputController: IMKInputController {
     // フォーカスが外れたときは、入力途中のものを確定せずに捨て、ASCII モードに戻す
     override func deactivateServer(_ sender: Any!) {
         active = false
+        shiftKey = nil
         modeTimer?.invalidate()
         modeFlash = ""
         if shown != nil && (!idle || mode != RINZE_MODE_ASCII) {

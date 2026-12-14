@@ -39,3 +39,7 @@ Firefox のように未確定文字列を含んだ surrounding text を返すア
 | `RINZE_RINZED` | 自動起動する `rinzed` のパス（未指定時は PATH から探索） |
 | `RINZE_FCITX_DEBUG` | 左文脈の診断出力を有効にする |
 | `RINZE_DIRECT_PROGRAMS` | 直接入力アプリ一覧の保存先ファイル |
+
+## 予測候補の選択
+
+[予測候補](../usage/typing.md)の表示中は Shift を単独で押して離すと次を選ぶ。修飾キーのイベントが届かない環境では `C-j` / `C-k` または `Tab` / `Shift-Tab` を使う。

@@ -421,6 +421,10 @@ text, snaps = type_into({ '' }, 'iAsi' .. snapshot .. '<Tab>' .. snapshot .. '<C
 check('見出し入力中に確定履歴から予測候補をフロートに出す', snaps[1].list, '明日')
 check('Tab で予測候補を選ぶと未確定文字列に反映される', snaps[2].preedit, '▼明日')
 check('Enter で予測候補を確定できる', text, '明日')
+text, snaps = type_into({ '' }, 'iAsi<C-j>' .. snapshot .. '<C-g><C-k>' .. snapshot .. '<CR>')
+check('C-k で選んだ予測候補を確定する', text, '明日')
+check('予測中の C-j で次を選ぶ', snaps[1].preedit, '▼明日')
+check('予測中の C-k で前を選ぶ', snaps[2].preedit, '▼明日')
 
 _, snaps = type_into({ '駅で友達に' }, 'AATt' .. position_snapshot .. '<CR>')
 check('別の文脈では選び直した候補に引っぱられない', snaps[1].preedit, '▼会っt')

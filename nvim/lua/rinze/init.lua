@@ -289,6 +289,7 @@ local KEYS = {
   { '<C-g>', 'ctrl-g' },
   { '<C-q>', 'ctrl-q' },
   { '<C-j>', 'ctrl-j' },
+  { '<C-k>', 'ctrl-k' },
 }
 for byte = 33, 126 do
   local c = string.char(byte)
@@ -393,6 +394,9 @@ local function key_opts(surface)
 end
 
 local function key_wanted(session, key)
+  if key.name == 'ctrl-k' then
+    return session.predicting
+  end
   local delegated_to_blink = session.blink and (key.name == 'tab' or key.name == 'shift-tab')
   return key.name == KAKUTEI or (not session.passthrough and not delegated_to_blink)
 end
@@ -446,6 +450,10 @@ local function show(session, res, left_after_commit)
   session.preedit = res.preedit
   session.surface.show_preedit(session, res.preedit)
   local predictions = not session.blink and res.predictions or nil
+  if session.predicting ~= present(predictions) then
+    session.predicting = present(predictions)
+    sync(session)
+  end
   show_float(session, res.minibuffer, res.candidates, predictions, res.annotation)
   session.surface.redraw()
   follow_mode(session, res)
@@ -765,7 +773,14 @@ local function on_key(session, key)
   -- CursorMovedI は先読みが尽きるまで起きないので、続けて打たれたキーの前でも確かめる
   flush_if_cursor_left_preedit(session)
   local left = session.surface.left_context() .. held
-  local ok, res = pcall(request, session, 'key', key.name, left)
+  local name = key.name
+  if session.predicting then
+    name = ({ ['ctrl-j'] = 'tab', ['ctrl-k'] = 'shift-tab' })[name] or name
+  elseif name == 'ctrl-k' then
+    pass_through(session, key, held)
+    return
+  end
+  local ok, res = pcall(request, session, 'key', name, left)
   if not ok then
     vim.notify(tostring(res), vim.log.levels.ERROR)
     pass_through(session, key, held)

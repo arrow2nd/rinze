@@ -87,9 +87,9 @@ public:
 
     InputContext *ic() { return ic_; }
 
-    bool press(const Key &key) {
+    bool press(const Key &key, bool release = false) {
         auto started = Clock::now();
-        bool accepted = frontend_->call<ITestFrontend::sendKeyEvent>(uuid_, key, false);
+        bool accepted = frontend_->call<ITestFrontend::sendKeyEvent>(uuid_, key, release);
         lastMillis = millisSince(started);
         return accepted;
     }
@@ -230,6 +230,19 @@ void typing(Instance *instance) {
     t.expectCommit("明日");
     FCITX_ASSERT(t.press("Return"));
     FCITX_ASSERT(t.preedit().empty()) << t.preedit();
+
+    t.type("Asi");
+    t.press("Shift_L");
+    t.press(Key("Shift_L"), true);
+    FCITX_ASSERT(t.preedit() == "▼明日") << t.preedit();
+    t.press("Control+g");
+    FCITX_ASSERT(t.press("Control+k"));
+    FCITX_ASSERT(t.preedit() == "▼明日");
+    t.press("Control+g");
+    FCITX_ASSERT(t.press("Control+j"));
+    FCITX_ASSERT(t.preedit() == "▼明日");
+    t.press("Control+g");
+    t.press("Control+g");
 
     // 次の文字で確定し、その文字はかなとして打つ
     t.type("Asita");
@@ -426,9 +439,9 @@ void typing(Instance *instance) {
         FCITX_ASSERT(t.press(ctrlG));
         FCITX_ASSERT(t.preedit().empty()) << ctrlG << ": " << t.preedit();
     }
-    for (auto [ctrl, committed] : {std::pair{"Control+j", "あした"}, std::pair{"Control+J", "あした"},
-                                   std::pair{"Control+q", "ｱｼﾀ"}, std::pair{"Control+Q", "ｱｼﾀ"}}) {
-        t.type("Asita");
+    for (auto [ctrl, committed] : {std::pair{"Control+j", "ぬぬ"}, std::pair{"Control+J", "ぬぬ"},
+                                   std::pair{"Control+q", "ﾇﾇ"}, std::pair{"Control+Q", "ﾇﾇ"}}) {
+        t.type("Nunu");
         t.expectCommit(committed);
         FCITX_ASSERT(t.press(ctrl)) << ctrl;
     }

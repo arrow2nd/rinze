@@ -36,7 +36,8 @@ expect(key(KeyCode.backspace, "\u{7f}"), "backspace", "BackSpace")
 expect(key(KeyCode.tab, "\t"), "tab", "Tab")
 expect(key(KeyCode.tab, "\u{19}", ignoring: "\t", .shift), "shift-tab", "Shift-Tab")
 
-// Ctrl は rinzed が扱う 3 つだけを送る
+// Ctrl の組み合わせ
+expect(key(40, "\u{b}", ignoring: "k", .control), "ctrl-k", "C-k")
 expect(key(38, "\n", ignoring: "j", .control), "ctrl-j", "C-j")
 expect(key(5, "\u{7}", ignoring: "g", .control), "ctrl-g", "C-g")
 expect(key(12, "\u{11}", ignoring: "q", .control), "ctrl-q", "C-q")
