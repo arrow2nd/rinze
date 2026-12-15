@@ -14,7 +14,7 @@ private let preeditAttributes: [NSAttributedString.Key: Any] = [
 /// 入力欄 1 つぶんの rinzed の接続。表示は最後の応答をそのまま写し、入力の状態は rinzed だけが持つ。
 @objc(RinzeInputController)
 final class RinzeInputController: IMKInputController {
-    private var connection: OpaquePointer?
+    private var session: InputSession?
     private var shown: OpaquePointer?
     private var mode: RinzeMode?
     private var passthrough = false
@@ -33,7 +33,6 @@ final class RinzeInputController: IMKInputController {
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
-        connection = rinze_client_new(Service.shared.handle)
         cachedApp = client()?.bundleIdentifier()
     }
 
@@ -42,7 +41,6 @@ final class RinzeInputController: IMKInputController {
         startupTimer?.invalidate()
         modeTimer?.invalidate()
         rinze_response_free(shown)
-        rinze_client_free(connection)
     }
 
     private func updateCachedState() {
@@ -55,19 +53,17 @@ final class RinzeInputController: IMKInputController {
             showsCandidates = false
             return
         }
-        if rinze_response_translating(shown) {
-            let owner = client() as AnyObject?
+        if rinze_response_translating(shown), let request = session {
             translationTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: false) {
-                [weak self] _ in
-                guard let self, self.active, let current = self.shown,
+                [weak self, weak request] _ in
+                guard let self, let request, self.isCurrent(request), let current = self.shown,
                     rinze_response_translating(current) else { return }
-                guard let owner, (self.client() as AnyObject?) === owner,
-                    !IsSecureEventInputEnabled(), !Service.shared.directApps.contains(self.app)
-                else {
-                    self.forgetSensitive()
+                guard !Service.shared.directApps.contains(self.app) else {
+                    self.discardSession()
                     return
                 }
-                self.apply(rinze_client_key(self.connection, "translation-poll", nil, 0))
+                let response = rinze_client_key(request.connection, "translation-poll", nil, 0)
+                self.apply(response, for: request)
             }
         }
         mode = rinze_response_mode(shown)
@@ -76,23 +72,49 @@ final class RinzeInputController: IMKInputController {
         showsCandidates = rinze_response_candidate_count(shown) > 0
     }
 
-    // 機密入力中は応答を待たず、未確定入力と遅延確定を接続ごと破棄する。
-    private func forgetSensitive() {
-        shiftKey = nil
-        guard !idle || !diagnosis.isEmpty || !notice.isEmpty else { return }
-        diagnosis = ""
-        if !idle || !notice.isEmpty {
-            rinze_client_free(connection)
-            connection = rinze_client_new(Service.shared.handle)
-            rinze_response_free(shown)
-            shown = nil
-            notice = ""
-            updateCachedState()
+    private func isCurrent(_ request: InputSession) -> Bool {
+        destination(for: request) != nil
+    }
+
+    private func destination(for request: InputSession) -> (IMKTextInput & NSObjectProtocol)? {
+        let owner = client()
+        let valid = request.accepts(
+            current: session, client: owner, active: active, secure: IsSecureEventInputEnabled()
+        ) {
+            discardSession()
         }
+        return valid ? owner : nil
+    }
+
+    private func openSession() -> InputSession? {
+        if let session { return isCurrent(session) ? session : nil }
+        guard active, let owner = client(), !IsSecureEventInputEnabled() else { return nil }
+        let request = InputSession(
+            owner: owner, connection: rinze_client_new(Service.shared.handle), release: rinze_client_free)
+        session = request
+        return request
+    }
+
+    // 応答を待たず接続ごと破棄する。別の入力先のマークや遅延確定には触れない。
+    private func discardSession() {
+        let previous = session
+        session = nil
+        startupTimer?.invalidate()
         modeTimer?.invalidate()
         modeFlash = ""
-        render()
+        diagnosis = ""
+        notice = ""
+        rinze_response_free(shown)
+        shown = nil
+        updateCachedState()
+        let clear = marked
+        marked = false
         Panel.shared.hide(owner: self)
+        if clear, let client = client(), session == nil, previous?.owner === client {
+            client.setMarkedText(
+                NSAttributedString(string: ""), selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
     }
 
     override func recognizedEvents(_ sender: Any!) -> Int {
@@ -103,7 +125,7 @@ final class RinzeInputController: IMKInputController {
         let held = shiftKey
         shiftKey = nil
         if IsSecureEventInputEnabled() {
-            forgetSensitive()
+            discardSession()
             return false
         }
         guard let event, !Service.shared.directApps.contains(app) else {
@@ -146,28 +168,23 @@ final class RinzeInputController: IMKInputController {
     override func activateServer(_ sender: Any!) {
         active = true
         if IsSecureEventInputEnabled() {
-            forgetSensitive()
+            discardSession()
             return
         }
         cachedApp = client()?.bundleIdentifier()
+        if let session, session.owner !== (client() as AnyObject?) { discardSession() }
+        guard let request = openSession() else { return }
         if shown == nil {
-            apply(rinze_client_discard_to(connection, RINZE_MODE_ASCII), announce: false)
+            apply(rinze_client_discard_to(request.connection, RINZE_MODE_ASCII), for: request, announce: false)
         } else {
             render()
         }
     }
 
-    // フォーカスが外れたときは、入力途中のものを確定せずに捨て、ASCII モードに戻す
+    // 入力欄を離れると接続を終了し、次の有効化時に ASCII モードで開始する。
     override func deactivateServer(_ sender: Any!) {
         active = false
-        diagnosis = ""
-        shiftKey = nil
-        modeTimer?.invalidate()
-        modeFlash = ""
-        if shown != nil && (!idle || mode != RINZE_MODE_ASCII) {
-            apply(rinze_client_discard_to(connection, RINZE_MODE_ASCII), announce: false)
-        }
-        Panel.shared.hide(owner: self)
+        discardSession()
     }
 
     // 入力ソースを切り替えたときやアプリが確定を求めたときは、表示どおりに確定する
@@ -209,26 +226,32 @@ final class RinzeInputController: IMKInputController {
     }
 
     private func press(_ key: String) -> Bool {
+        guard let request = openSession() else { return false }
         let surrounding = Service.shared.debug || !passthrough ? leftSurrounding() : nil
+        guard isCurrent(request) else { return true }
         let response = rinze_client_key(
-            connection, key, surrounding?.text, surrounding?.cursor ?? 0)
+            request.connection, key, surrounding?.text, surrounding?.cursor ?? 0)
+        guard isCurrent(request) else {
+            rinze_response_free(response)
+            return true
+        }
         if key == "ctrl-t" || shown.map({ rinze_response_translation_active($0) }) == true {
             diagnosis = ""
         } else if Service.shared.debug {
             var left: UnsafePointer<CChar>?
-            let origin = rinze_client_left_context(connection, &left)
+            let origin = rinze_client_left_context(request.connection, &left)
             let text = left.map { String(cString: $0) } ?? ""
             diagnosis =
                 surrounding == nil ? "左文脈 (取れない)" : "左文脈 (\(originName(origin))): \(text)"
         }
-        return apply(response)
+        return apply(response, for: request)
     }
 
     private func flush() {
         if IsSecureEventInputEnabled() {
-            forgetSensitive()
-        } else if !idle {
-            apply(rinze_client_flush(connection))
+            discardSession()
+        } else if !idle, let request = session, isCurrent(request) {
+            apply(rinze_client_flush(request.connection), for: request)
         }
     }
 
@@ -256,10 +279,16 @@ final class RinzeInputController: IMKInputController {
     }
 
     @discardableResult
-    private func apply(_ response: OpaquePointer?, announce: Bool = true) -> Bool {
+    private func apply(
+        _ response: OpaquePointer?, for request: InputSession, announce: Bool = true
+    ) -> Bool {
+        guard isCurrent(request) else {
+            rinze_response_free(response)
+            return true
+        }
         guard let response else {
             var message: UnsafePointer<CChar>?
-            let failure = rinze_client_failure(connection, &message)
+            let failure = rinze_client_failure(request.connection, &message)
             notice = message.map { String(cString: $0) } ?? ""
             NSLog("rinze: %@", notice)
             if failure == RINZE_FAILURE_DELAYED {
@@ -270,7 +299,7 @@ final class RinzeInputController: IMKInputController {
             shown = nil
             updateCachedState()
             render()
-            if failure == RINZE_FAILURE_STARTING {
+            if failure == RINZE_FAILURE_STARTING, isCurrent(request) {
                 watchStartup()
             }
             return false
@@ -278,7 +307,16 @@ final class RinzeInputController: IMKInputController {
         let commitPtr = rinze_response_commit(response)!
         if commitPtr.pointee != 0 {
             let commit = String(cString: commitPtr)
-            client()?.insertText(commit, replacementRange: NSRange(location: NSNotFound, length: 0))
+            // commit には待ち切れなかった前の応答も含まれる。挿入先を取り直して検証する。
+            guard let destination = destination(for: request) else {
+                rinze_response_free(response)
+                return true
+            }
+            destination.insertText(commit, replacementRange: NSRange(location: NSNotFound, length: 0))
+            guard isCurrent(request) else {
+                rinze_response_free(response)
+                return true
+            }
             marked = false
         }
         let before = mode
@@ -295,13 +333,7 @@ final class RinzeInputController: IMKInputController {
     }
 
     private func render() {
-        if IsSecureEventInputEnabled() && (!idle || !diagnosis.isEmpty || !notice.isEmpty) {
-            forgetSensitive()
-            return
-        }
-        guard let client = client() else {
-            return
-        }
+        guard let request = session, let client = destination(for: request) else { return }
         let preedit: String
         if let shown, let ptr = rinze_response_preedit(shown), ptr.pointee != 0 {
             preedit = String(cString: ptr)
@@ -310,15 +342,13 @@ final class RinzeInputController: IMKInputController {
         }
         if !preedit.isEmpty || marked {
             let text = NSAttributedString(string: preedit, attributes: preeditAttributes)
+            guard isCurrent(request) else { return }
+            marked = !preedit.isEmpty
             client.setMarkedText(
                 text, selectionRange: NSRange(location: preedit.utf16.count, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0))
         }
-        marked = !preedit.isEmpty
-        // フォーカスの無い入力欄がタイマーから描き直しても、いま打っている入力欄のパネルに触れない
-        guard active else {
-            return
-        }
+        guard isCurrent(request) else { return }
 
         var lines: [PanelLine] = []
         if !notice.isEmpty {
@@ -379,7 +409,9 @@ final class RinzeInputController: IMKInputController {
         if lines.isEmpty {
             Panel.shared.hide(owner: self)
         } else {
-            Panel.shared.show(lines: lines, below: cursorRect(client), owner: self)
+            let rect = cursorRect(client)
+            guard isCurrent(request) else { return }
+            Panel.shared.show(lines: lines, below: rect, owner: self)
         }
     }
 
@@ -406,20 +438,22 @@ final class RinzeInputController: IMKInputController {
 
     // rinzed の起動を待つ間、待ち受けを始めたか起動に失敗したかを確かめ、打鍵の無いうちに表示を直す
     private func watchStartup() {
+        guard let request = session else { return }
         startupTimer?.invalidate()
         startupTimer = Timer.scheduledTimer(withTimeInterval: startupPollInterval, repeats: true) {
-            [weak self] timer in
-            guard let self else {
+            [weak self, weak request] timer in
+            guard let self, let request, self.isCurrent(request) else {
                 timer.invalidate()
                 return
             }
             let (status, message) = Service.shared.poll()
+            guard self.isCurrent(request) else { return }
             if status == RINZE_STATUS_STARTING {
                 return
             }
             timer.invalidate()
             if status == RINZE_STATUS_READY {
-                self.apply(rinze_client_discard_to(self.connection, RINZE_MODE_ASCII), announce: false)
+                self.apply(rinze_client_discard_to(request.connection, RINZE_MODE_ASCII), for: request, announce: false)
             } else {
                 self.notice = message
                 self.render()

@@ -259,6 +259,48 @@ mod tests {
     }
 
     #[test]
+    fn 遅延確定の回収後に接続が切れても次の入力に持ち越さない() {
+        let service = crate::Service::new(crate::Options {
+            socket: Some("unused".into()),
+            program: None,
+        })
+        .unwrap();
+        let mut client = crate::Client::new(service);
+        let (mut old, mut server) = pair();
+        assert!(matches!(
+            old.call("key", &[], Duration::ZERO),
+            Err(CallError::NoResponse)
+        ));
+        let send = |server: &mut UnixStream, commit: &str| {
+            let id = request_id(server);
+            let body = Value::Map(vec![
+                ("commit".into(), commit.into()),
+                ("mode".into(), "hiragana".into()),
+                ("version".into(), 1.into()),
+            ]);
+            let reply = Value::Array(vec![
+                MSGPACK_RPC_RESPONSE.into(),
+                id.into(),
+                Value::Nil,
+                body,
+            ]);
+            rmpv::encode::write_value(server, &reply).unwrap();
+        };
+        send(&mut server, "前の入力欄");
+        client.connection = Some(old);
+        let peer = std::thread::spawn(move || request_id(&mut server));
+        assert!(matches!(client.key("a", None), Err(crate::Error::Lost(_))));
+        peer.join().unwrap();
+        assert!(client.late_commit.is_empty());
+
+        let (new, mut server) = pair();
+        client.connection = Some(new);
+        let peer = std::thread::spawn(move || send(&mut server, "あ"));
+        assert_eq!(client.key("a", None).unwrap().commit, "あ");
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn 上限を超える応答は本体を待たずに拒む() {
         let (mut connection, mut server) = pair();
         let handle = std::thread::spawn(move || {

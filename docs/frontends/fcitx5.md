@@ -40,6 +40,8 @@ Firefox のように未確定文字列を含んだ surrounding text を返すア
 | `RINZE_FCITX_DEBUG` | 左文脈の診断出力を有効にする |
 | `RINZE_DIRECT_PROGRAMS` | 直接入力アプリ一覧の保存先ファイル |
 
+旧版の `rinzed` は訳のプレビュー中であることを通知しないため、`RINZE_FCITX_DEBUG` が有効だとプレビュー中の打鍵で左文脈が診断出力に含まれる場合がある。更新中は診断を無効にし、フロントエンドと `rinzed` を同時に更新して両方を再起動する。
+
 ## 予測候補の選択
 
 [予測候補](../usage/typing.md)の表示中は Shift を単独で押して離すと次を選ぶ。修飾キーのイベントが届かない環境では `C-j` / `C-k` または `Tab` / `Shift-Tab` を使う。

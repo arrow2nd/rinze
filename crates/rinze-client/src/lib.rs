@@ -195,7 +195,13 @@ impl Client {
         match &result {
             Ok(response) => self.trail.displayed(&response.preedit),
             Err(Error::Delayed(_)) => {}
-            Err(_) => self.trail.displayed(""),
+            Err(_) => {
+                // 遅延応答を回収した直後の要求も失敗し得る。古い確定を次の接続に渡さない。
+                self.connection = None;
+                self.late_commit.clear();
+                self.trail = PreeditTrail::default();
+                self.last_left_context = None;
+            }
         }
         result
     }

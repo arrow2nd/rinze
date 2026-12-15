@@ -34,6 +34,8 @@ stdenv.mkDerivation {
     swiftc -swift-version 5 -target ${target} -import-objc-header ${header} \
       -o test Sources/Keys.swift Sources/Modes.swift Sources/DirectApps.swift Tests/main.swift
     ./test Info.plist Resources
+    swiftc -swift-version 5 -target ${target} -o session-test Sources/InputSession.swift Tests/InputSessionTests.swift
+    ./session-test
     runHook postCheck
   '';
 
