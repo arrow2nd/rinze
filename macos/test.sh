@@ -9,4 +9,4 @@ ${SWIFTC:-env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcrun swiftc} -swift-version 
   -import-objc-header crates/rinze-client/include/rinze_client.h \
   -o "$out" \
   macos/Sources/Keys.swift macos/Sources/Modes.swift macos/Sources/DirectApps.swift macos/Tests/main.swift
-"$out" macos/Info.plist macos/Resources
+"$out" macos/Info.plist macos/Resources macos/rinze.entitlements

@@ -55,3 +55,11 @@ nix build .#checks.aarch64-darwin.rinze-macos -L
 ```
 
 キー変換、左文脈の抽出範囲、直接入力アプリの設定管理など、InputMethodKit に依存しないロジックを単体テストで検証する。InputMethodKit を介した実際の打鍵やパネル・メニューバー表示は、ビルドしたアプリをインストールして手動で確認する。
+
+署名用の権限が App Sandbox、IMK 接続名、既定ソケットの例外に限定されていることも検査する。以下は macOS 実機で通常ビルドと Home Manager の各経路について確認する。
+
+1. [導入手順](../install/macos.md)に従い、新規導入と旧版からの更新で署名と接続を確認する。Nix ではストア内のアプリにも `sh macos/sign.sh "result/Library/Input Methods/rinze.app" macos/rinze.entitlements --verify` を実行する。
+2. アクティビティモニタの「サンドボックス」列で入力メソッドが有効であることを確認する。`log stream --predicate 'process == "rinze" OR (eventMessage CONTAINS "rinze" AND eventMessage CONTAINS "deny")'` で IMK 登録・ソケット接続の拒否を調べる。
+3. テキストエディットで `C-j`、かな入力、変換、候補選択、確定、辞書登録を試す。直接入力の設定が再起動後も残り、Neovim と同じプロセス・ユーザー辞書を使い、再ログイン後も登録語と学習履歴が残ることを確認する。
+4. テスト用アカウントで他のクライアントと LaunchAgent を停止し、接続検査が非ゼロで終了し、打鍵が入力先に渡り、別のデーモンが起動しないことを確認する。常駐を再開して変換が復旧することを確認する。
+5. テスト用の複製に権限を付けずアドホック署名し、起動時に拒否されることを確認する。使用中のバンドルや証明書は変更しない。

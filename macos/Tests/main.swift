@@ -89,6 +89,18 @@ expect(
     FileManager.default.fileExists(atPath: "\(CommandLine.arguments[2])/\(icon)"), true,
     "\(icon) がある")
 
+let entitlements = NSDictionary(contentsOfFile: CommandLine.arguments[3])!
+let connectionName = plist["InputMethodConnectionName"] as! String
+expect(entitlements.count, 3, "入力メソッドの権限を限定する")
+expect(entitlements["com.apple.security.app-sandbox"] as? Bool, true, "App Sandbox")
+expect(
+    entitlements["com.apple.security.temporary-exception.mach-register.global-name"] as? [String],
+    [connectionName], "IMK の接続名だけを登録する")
+expect(
+    entitlements["com.apple.security.temporary-exception.sbpl"] as? [String],
+    [#"(allow file-read-metadata network-outbound (home-literal "/Library/Caches/rinze/rinze.sock"))"#],
+    "既定のソケットだけを許可する")
+
 if failures > 0 {
     print("\(failures) 件の失敗")
     exit(1)

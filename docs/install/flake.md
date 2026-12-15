@@ -65,4 +65,6 @@ rinzed.override {
 inputs.rinze.url = "github:arrow2nd/rinze/v0.1.0";
 ```
 
+macOS 入力メソッドは常駐するプロセスにのみ接続する。Nix ストアの署名と配置後の最終署名、更新手順は [macOS で入れる](macos.md)を参照。
+
 稼働中のバージョンは `rinzed --version` で確認できる。

@@ -3,7 +3,7 @@
   stdenv,
   callPackage,
   swift,
-  rinzed,
+  rcodesign,
 }:
 let
   version = (lib.importTOML ../Cargo.toml).workspace.package.version;
@@ -33,11 +33,10 @@ stdenv.mkDerivation {
     runHook preCheck
     swiftc -swift-version 5 -target ${target} -import-objc-header ${header} \
       -o test Sources/Keys.swift Sources/Modes.swift Sources/DirectApps.swift Tests/main.swift
-    ./test Info.plist Resources
+    ./test Info.plist Resources rinze.entitlements
     runHook postCheck
   '';
 
-  # アプリが起動する rinzed を Info.plist の RinzedPath に書く。入力メソッドのプロセスの PATH には利用者のシェルの設定が入らない
   installPhase = ''
     runHook preInstall
     app="$out/Library/Input Methods/rinze.app/Contents"
@@ -45,9 +44,14 @@ stdenv.mkDerivation {
     cp rinze "$app/MacOS/rinze"
     cp -R Resources/. "$app/Resources/"
     sed -e '/<key>CFBundleShortVersionString<\/key>/{n;s|<string>.*</string>|<string>${version}</string>|;}' \
-      -e 's|^</dict>$|\t<key>RinzedPath</key>\n\t<string>${lib.getExe rinzed}</string>\n</dict>|' \
       Info.plist > "$app/Info.plist"
     runHook postInstall
+  '';
+
+  # strip などによる実行ファイルの変更が終わってから署名する。
+  postFixup = ''
+    ${rcodesign}/bin/rcodesign sign --entitlements-xml-file ${../macos/rinze.entitlements} \
+      "$out/Library/Input Methods/rinze.app"
   '';
 
   passthru = { inherit rinze-client; };
