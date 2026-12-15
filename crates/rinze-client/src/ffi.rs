@@ -82,6 +82,7 @@ struct CandidateFfi {
 pub struct RinzeResponse {
     handled: bool,
     translating: bool,
+    drafting: bool,
     passthrough: bool,
     idle: bool,
     mode: RinzeMode,
@@ -221,6 +222,7 @@ impl From<Response> for RinzeResponse {
         RinzeResponse {
             handled: response.handled,
             translating: response.translating,
+            drafting: response.drafting,
             passthrough: response.passthrough,
             idle,
             mode: response.mode.into(),
@@ -398,6 +400,9 @@ pub unsafe extern "C" fn rinze_client_discard_to(
     client: *mut RinzeClient,
     mode: RinzeMode,
 ) -> *mut RinzeResponse {
+    if let Some(client) = unsafe { client.as_mut() } {
+        client.left_context = None;
+    }
     request(client, |c| c.discard_to(mode.into()))
 }
 
@@ -484,6 +489,12 @@ fn read<T: Copy>(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_handled(response: *const RinzeResponse) -> bool {
     read(response, false, |r| r.handled)
+}
+
+/// 翻訳の下書きを編集中か。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rinze_response_drafting(response: *const RinzeResponse) -> bool {
+    read(response, false, |r| r.drafting)
 }
 
 /// 翻訳が完了するまで translation-poll を送る。

@@ -19,6 +19,7 @@ mod script;
 
 use std::borrow::Cow;
 use std::mem;
+use std::sync::Arc;
 
 use romaji::Romaji;
 
@@ -205,25 +206,25 @@ pub struct PredictionItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Predictions {
-    pub items: Vec<PredictionItem>,
+    pub items: Arc<[PredictionItem]>,
     /// Tab / Shift-Tab で選択中のインデックス。未選択なら None。
     pub selected: Option<usize>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Session {
     input: Input,
     version: u64,
     registration_depth: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Input {
     Kana(KanaInput),
     Latin(Latin),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct KanaInput {
     script: Script,
     phase: Phase,
@@ -268,14 +269,14 @@ enum KanaKey {
     Cancel,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct PredictionState {
     queried: Option<(String, String)>,
-    items: Vec<PredictionItem>,
+    items: Arc<[PredictionItem]>,
     selected: Option<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Phase {
     Direct {
         roman: Romaji,
@@ -316,7 +317,7 @@ impl Default for Phase {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Conversion {
     midashi: Midashi,
     left_context: String,
@@ -325,10 +326,10 @@ struct Conversion {
     cursor: Cursor,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Candidates(Vec<String>);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Registration {
     origin: Origin,
     left_context: String,
@@ -336,7 +337,7 @@ struct Registration {
     inner: Session,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Origin {
     Candidates(Box<Conversion>),
     NoCandidates(Midashi),
@@ -394,6 +395,30 @@ pub enum TranslationSource {
 }
 
 impl Session {
+    /// 下書き側で編集キーを扱える状態かを、翻訳対象を複製せずに調べる。
+    pub fn translation_idle(&self) -> bool {
+        match &self.input {
+            Input::Latin(_) => true,
+            Input::Kana(kana) => matches!(&kana.phase, Phase::Direct { roman } if roman.is_empty()),
+        }
+    }
+
+    /// 翻訳中は候補や注釈を表示しない。元のセッションには選択状態を残す。
+    pub fn translation_view(&mut self, preview: bool) -> Response {
+        self.version += 1;
+        Response {
+            handled: true,
+            version: self.version,
+            mode: self.mode(),
+            preedit: if preview {
+                String::new()
+            } else {
+                self.preedit()
+            },
+            ..Response::default()
+        }
+    }
+
     pub fn translation_source(&self) -> Option<TranslationSource> {
         let Input::Kana(kana) = &self.input else {
             return Some(TranslationSource::Idle);
@@ -739,7 +764,7 @@ impl KanaInput {
         let tail = roman.peek_flush();
         if kana.is_empty() && tail.is_empty() {
             pred.queried = None;
-            pred.items.clear();
+            pred.items = Arc::default();
             pred.selected = None;
             return;
         }

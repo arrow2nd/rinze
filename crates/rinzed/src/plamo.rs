@@ -1,13 +1,41 @@
 //! PLaMo の GGUF に埋め込まれたチャットテンプレートを llama-server で実行する。
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+pub(super) const MAX_BYTES: usize = 8192;
+
+// 接続の登録と取消の早い方だけが初期化する。取消が先なら原文を送らない。
+type Connection = Arc<OnceLock<Option<TcpStream>>>;
+
+pub(super) struct Job {
+    pub(super) rx: Receiver<Option<String>>,
+    connection: Connection,
+}
+
+impl Job {
+    pub(super) fn new(rx: Receiver<Option<String>>) -> Self {
+        Self {
+            rx,
+            connection: Arc::default(),
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if let Some(socket) = self.connection.get_or_init(|| None) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
 
 const LANGUAGES: &str = "en zh zh-hans zh-hant ko ar az be bg bn ca ceb de es et eu fa fr gu he hi hr hu hy id it jv ka kk km lt lv ml mr ms my ne nl pa pl ru si sk sl sr sw ta te th tl ur uz vi";
 
@@ -25,6 +53,8 @@ pub(super) struct Settings {
     languages: Vec<String>,
     #[serde(skip)]
     state: PathBuf,
+    #[serde(skip)]
+    label: String,
 }
 
 fn english() -> String {
@@ -65,12 +95,15 @@ impl Settings {
         {
             return None;
         }
+        let mut seen = std::collections::HashSet::new();
+        settings.languages.retain(|lang| seen.insert(lang.clone()));
         if let Ok(saved) = std::fs::read_to_string(&state)
             && settings.languages.contains(&saved)
         {
             settings.target = saved;
         }
         settings.state = state;
+        settings.update_label();
         Some(settings)
     }
 
@@ -82,18 +115,23 @@ impl Settings {
             .unwrap();
         let n = self.languages.len();
         self.target = self.languages[(i + if forward { 1 } else { n - 1 }) % n].clone();
+        self.update_label();
         if crate::file::rewrite(&self.state, |_| Ok(self.target.clone())).is_err() {
             crate::log!("翻訳先を保存できない");
         }
     }
 
-    pub(super) fn label(&self) -> String {
-        format!("[JA → {}] ", self.target.to_ascii_uppercase())
+    fn update_label(&mut self) {
+        self.label = format!("[JA → {}] ", self.target.to_ascii_uppercase());
     }
 
-    pub(super) fn start(&self, text: String, abbrev: bool) -> Option<Receiver<Option<String>>> {
+    pub(super) fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub(super) fn start(&self, text: String, abbrev: bool) -> Option<Job> {
         static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-        if text.trim().is_empty() || text.len() > 8192 || text.contains("<|plamo:") {
+        if text.trim().is_empty() || text.len() > MAX_BYTES || text.contains("<|plamo:") {
             return None;
         }
         let port = self.port;
@@ -104,8 +142,10 @@ impl Settings {
                 (n < 4).then_some(n + 1)
             })
             .ok()?;
+        let job = Job::new(rx);
+        let connection = job.connection.clone();
         let result = std::thread::Builder::new().spawn(move || {
-            let answer = translate(port, &text, &target, abbrev);
+            let answer = translate(port, &text, &target, abbrev, &connection);
             ACTIVE.fetch_sub(1, Ordering::Relaxed);
             let _ = tx.send(answer);
         });
@@ -113,7 +153,7 @@ impl Settings {
             ACTIVE.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
-        Some(rx)
+        Some(job)
     }
 }
 
@@ -130,10 +170,20 @@ fn request(text: &str, target: &str, abbrev: bool) -> Value {
 }
 
 // localhost の名前解決、プロキシ、リダイレクトを介さず、非ストリーミング応答だけを読む。
-fn translate(port: u16, text: &str, target: &str, abbrev: bool) -> Option<String> {
+fn translate(
+    port: u16,
+    text: &str,
+    target: &str,
+    abbrev: bool,
+    connection: &Connection,
+) -> Option<String> {
+    if connection.get().is_some() {
+        return None;
+    }
     let mut socket =
         TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(1))
             .ok()?;
+    connection.set(Some(socket.try_clone().ok()?)).ok()?;
     socket
         .set_write_timeout(Some(Duration::from_secs(2)))
         .ok()?;
@@ -188,7 +238,35 @@ mod tests {
         settings.cycle(true);
         assert_eq!(load("").target, "ko");
         assert_eq!(load("languages=['de','en']\ntarget='de'").target, "de");
+        let mut duplicate = load("languages=['en','en','ko']");
+        assert_eq!(duplicate.target, "ko");
+        duplicate.cycle(true);
+        assert_eq!(duplicate.target, "en");
+        duplicate.cycle(false);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "ko");
+    }
+
+    #[test]
+    fn 接続前に取り消した原文を送信しない() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let job = Job::new(mpsc::channel().1);
+        let connection = job.connection.clone();
+        drop(job);
+        assert!(
+            translate(
+                listener.local_addr().unwrap().port(),
+                "文",
+                "en",
+                false,
+                &connection
+            )
+            .is_none()
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

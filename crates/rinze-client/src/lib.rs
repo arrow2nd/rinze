@@ -151,7 +151,24 @@ impl Client {
 
     /// 入力途中のものを確定せずに捨て、入力モードを `target` にする。
     pub fn discard_to(&mut self, target: Mode) -> Result<Response, Error> {
-        self.call("discard", &[mode_name(target)])
+        self.trail = PreeditTrail::default();
+        self.last_left_context = None;
+        // フォーカスを失った入力欄の遅延確定を次の入力欄に渡さない。
+        self.late_commit.clear();
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(Connection::has_unanswered)
+        {
+            self.connection = None;
+        }
+        match self.call("discard", &[mode_name(target)]) {
+            Err(Error::Delayed(message)) => {
+                self.connection = None;
+                Err(Error::Lost(message))
+            }
+            result => result,
+        }
     }
 
     /// 入力途中のものを表示どおりに確定する。入力モードは変えない。

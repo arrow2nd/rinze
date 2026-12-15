@@ -56,11 +56,19 @@ final class RinzeInputController: IMKInputController {
             return
         }
         if rinze_response_translating(shown) {
+            let owner = client() as AnyObject?
             translationTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: false) {
                 [weak self] _ in
                 guard let self, self.active, let current = self.shown,
                     rinze_response_translating(current) else { return }
-                _ = self.press("translation-poll")
+                guard let owner, (self.client() as AnyObject?) === owner,
+                    !IsSecureEventInputEnabled(), !Service.shared.directApps.contains(self.app)
+                else {
+                    self.diagnosis = ""
+                    self.apply(rinze_client_discard_to(self.connection, RINZE_MODE_ASCII), announce: false)
+                    return
+                }
+                self.apply(rinze_client_key(self.connection, "translation-poll", nil, 0))
             }
         }
         mode = rinze_response_mode(shown)
@@ -83,12 +91,10 @@ final class RinzeInputController: IMKInputController {
         }
         let predicting = shown.map { rinze_response_prediction_count($0) > 0 } ?? false
         if event.type == .flagsChanged {
-            guard predicting, [56, 60].contains(event.keyCode) else { return false }
-            let flags = event.modifierFlags.intersection([.shift, .control, .command, .option, .function])
-            if held == nil && flags == .shift {
-                shiftKey = event.keyCode
-            }
-            return held == event.keyCode && flags.isEmpty && press("tab")
+            guard predicting else { return false }
+            let tap = shiftTap(held: held, keyCode: event.keyCode, modifiers: event.modifierFlags)
+            shiftKey = tap.held
+            return tap.select && press("tab")
         }
         guard event.type == .keyDown else { return false }
         var name = keyName(event)
@@ -130,6 +136,7 @@ final class RinzeInputController: IMKInputController {
     // フォーカスが外れたときは、入力途中のものを確定せずに捨て、ASCII モードに戻す
     override func deactivateServer(_ sender: Any!) {
         active = false
+        diagnosis = ""
         shiftKey = nil
         modeTimer?.invalidate()
         modeFlash = ""
@@ -181,7 +188,9 @@ final class RinzeInputController: IMKInputController {
         let surrounding = Service.shared.debug || !passthrough ? leftSurrounding() : nil
         let response = rinze_client_key(
             connection, key, surrounding?.text, surrounding?.cursor ?? 0)
-        if Service.shared.debug {
+        if key == "ctrl-t" || shown.map({ rinze_response_drafting($0) }) == true {
+            diagnosis = ""
+        } else if Service.shared.debug {
             var left: UnsafePointer<CChar>?
             let origin = rinze_client_left_context(connection, &left)
             let text = left.map { String(cString: $0) } ?? ""

@@ -101,6 +101,9 @@ void rinze_response_free(RinzeResponse *response);
 // false なら、`commit` を確定したあと元のキーをアプリにそのまま渡す。
 bool rinze_response_handled(const RinzeResponse *response);
 
+// 翻訳の下書きを編集中か。
+bool rinze_response_drafting(const RinzeResponse *response);
+
 // 翻訳が完了するまで translation-poll を送る。
 bool rinze_response_translating(const RinzeResponse *response);
 

@@ -1808,6 +1808,7 @@ fn 見出し入力中の予測候補を_tab_で選び_c_g_や_space_で切り替
 
     ed.type_keys("Hi");
     let preds = ed.last.predictions.as_ref().unwrap();
+    let original = preds.clone();
     assert_eq!((preds.items.len(), preds.selected), (2, None));
     assert_eq!(ed.preedit(), "▽ひ");
 
@@ -1817,6 +1818,12 @@ fn 見出し入力中の予測候補を_tab_で選び_c_g_や_space_で切り替
 
     ed.type_keys("<Tab>");
     assert_eq!(ed.last.predictions.as_ref().unwrap().selected, Some(1));
+    assert_eq!(ed.preedit(), "▼秘密");
+    let current = ed.last.predictions.as_ref().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&original.items, &current.items));
+    ed.type_keys("<Tab>");
+    assert_eq!(ed.preedit(), "▼浩");
+    ed.type_keys("<S-Tab>");
     assert_eq!(ed.preedit(), "▼秘密");
 
     ed.type_keys("<S-Tab>");

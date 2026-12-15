@@ -1,7 +1,7 @@
 //! 接続内の SKK 入力に下書きと訳のプレビューを重ねる。原文の編集状態は確定まで残す。
-use crate::plamo::Settings;
+use crate::plamo::{Job, MAX_BYTES, Settings};
 use rinze_engine::{Converter, Key, Mode, Response, Session, TranslationSource};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::TryRecvError;
 
 struct Draft {
     text: String,
@@ -9,7 +9,7 @@ struct Draft {
 }
 
 enum Translation {
-    Waiting(Receiver<Option<String>>),
+    Waiting(Job),
     Preview(String),
 }
 
@@ -82,10 +82,7 @@ impl Input {
 
     fn edit(&mut self, key: Key, left: &str, converter: &mut dyn Converter) -> Response {
         let draft = self.draft.as_mut().unwrap();
-        if matches!(
-            self.session.translation_source(),
-            Some(TranslationSource::Idle)
-        ) {
+        if self.session.translation_idle() {
             match key {
                 Key::Tab | Key::BackTab => draft.settings.cycle(key == Key::Tab),
                 Key::Backspace => {
@@ -105,8 +102,16 @@ impl Input {
 
     fn type_key(&mut self, key: Key, left: &str, converter: &mut dyn Converter) -> Response {
         let draft = self.draft.as_ref().unwrap();
-        let context = format!("{left}{}", draft.text);
-        let mut r = self.session.handle(key, &context, converter);
+        // 変換で確定する文字数は打鍵前には分からない。上限を超えたら変換状態も戻す。
+        let before = self.session.clone();
+        let context;
+        let left = if left.is_empty() {
+            &draft.text
+        } else {
+            context = [left, &draft.text].concat();
+            &context
+        };
+        let mut r = self.session.handle(key, left, converter);
         if !r.handled {
             match key {
                 Key::Space => r.commit.push(' '),
@@ -115,17 +120,39 @@ impl Input {
             }
             r.handled = true;
         }
-        self.capture(r)
+        self.capture(r, Some(before), converter)
     }
 
-    pub(super) fn capture(&mut self, mut r: Response) -> Response {
+    pub(super) fn capture(
+        &mut self,
+        mut r: Response,
+        before: Option<Session>,
+        converter: &dyn Converter,
+    ) -> Response {
+        if let Some(draft) = &self.draft
+            && draft.text.len()
+                + r.commit.len()
+                + r.preedit.len()
+                + r.minibuffer
+                    .as_ref()
+                    .map_or(0, |m| m.text.len() + m.preedit.len())
+                > MAX_BYTES
+            && let Some(before) = before
+        {
+            self.session = before;
+            return self.notice(converter, "下書きは8192バイトまで");
+        }
+        self.decorate(&mut r);
+        r
+    }
+
+    fn decorate(&mut self, r: &mut Response) {
         if let Some(draft) = &mut self.draft {
             draft.text.push_str(&r.commit);
             r.commit.clear();
-            r.preedit = format!("{}{}{}", draft.settings.label(), draft.text, r.preedit);
+            r.preedit = [draft.settings.label(), &draft.text, &r.preedit].concat();
             r.passthrough = false;
         }
-        r
     }
 
     fn translate(&mut self, converter: &dyn Converter) -> Response {
@@ -158,8 +185,8 @@ impl Input {
     }
 
     fn poll(&mut self) {
-        if let Some(Translation::Waiting(rx)) = &self.translation {
-            self.translation = match rx.try_recv() {
+        if let Some(Translation::Waiting(job)) = &self.translation {
+            self.translation = match job.rx.try_recv() {
                 Ok(Some(answer)) => Some(Translation::Preview(answer)),
                 Err(TryRecvError::Empty) => return,
                 _ => None,
@@ -174,25 +201,53 @@ impl Input {
     }
 
     fn render(&mut self, converter: &dyn Converter) -> Response {
-        let r = self.session.refresh(converter);
-        let mut r = self.capture(r);
-        if let Some(state) = &self.translation {
-            r.predictions = None;
-            r.reading = None;
-            r.annotation = None;
-            match state {
-                Translation::Waiting(_) => r.preedit.push_str(" …"),
-                Translation::Preview(text) => {
-                    let label = self
-                        .draft
-                        .as_ref()
-                        .map(|d| d.settings.label())
-                        .unwrap_or_default();
-                    r.preedit = format!("{label}▼{text}");
+        match &self.translation {
+            Some(Translation::Preview(text)) => {
+                let mut r = self.session.translation_view(true);
+                let label = self
+                    .draft
+                    .as_ref()
+                    .map(|d| d.settings.label())
+                    .unwrap_or_default();
+                r.preedit = [label, "▼", text].concat();
+                r
+            }
+            Some(Translation::Waiting(_)) => {
+                let mut r = self.session.translation_view(false);
+                if let Some(draft) = &self.draft {
+                    r.preedit = [draft.settings.label(), &draft.text, &r.preedit, " …"].concat();
+                } else {
+                    r.preedit.push_str(" …");
                 }
+                r
+            }
+            None => {
+                let mut r = self.session.refresh(converter);
+                self.decorate(&mut r);
+                r
             }
         }
-        r
+    }
+
+    pub(super) fn translate_choice(
+        &mut self,
+        version: u64,
+        word: &str,
+        left: &str,
+        converter: &mut dyn Converter,
+    ) -> Response {
+        let chosen = self.session.clone().choose(version, word, left, converter);
+        if !chosen.handled || self.drafting() || self.translation.is_some() {
+            return self.notice(converter, "候補を選び直してください");
+        }
+        let Some(settings) = Settings::load() else {
+            return self.notice(converter, "翻訳設定を確認");
+        };
+        let Some(job) = settings.start(chosen.commit, false) else {
+            return self.notice(converter, "翻訳を開始できない");
+        };
+        self.translation = Some(Translation::Waiting(job));
+        self.render(converter)
     }
 
     pub(super) fn finish(&mut self, mut r: Response, discard: bool) -> Response {
@@ -359,14 +414,14 @@ mod tests {
             "[JA → EN] あ"
         );
         let (tx, rx) = mpsc::channel();
-        input.translation = Some(Translation::Waiting(rx));
+        input.translation = Some(Translation::Waiting(Job::new(rx)));
         assert_eq!(
             input.key("tab", "", converter).unwrap().preedit,
             "[JA → KO] あ"
         );
         assert!(tx.send(Some("old".into())).is_err());
         let (tx, rx) = mpsc::channel();
-        input.translation = Some(Translation::Waiting(rx));
+        input.translation = Some(Translation::Waiting(Job::new(rx)));
         tx.send(None).unwrap();
         assert_eq!(
             input
@@ -376,5 +431,57 @@ mod tests {
             "[JA → KO] あ"
         );
         assert_eq!(input.key("enter", "", converter).unwrap().commit, "あ");
+    }
+
+    #[test]
+    fn 上限を超える打鍵は確定せず直前の状態を保つ() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut input = draft(&dir, 8000);
+        let backend = backend();
+        let c = &mut SharedConverter {
+            backend: &backend,
+            read_only: true,
+        };
+        let prefix = "あ".repeat(2729) + "ab";
+        input.draft.as_mut().unwrap().text = prefix.clone();
+        assert_eq!(prefix.len(), MAX_BYTES - 3);
+        let full = input.key("a", "", c).unwrap();
+        assert!(full.preedit.ends_with("abあ"));
+        let rejected = input.key("a", "", c).unwrap();
+        assert!(rejected.annotation.is_some());
+        assert!(rejected.commit.is_empty());
+        assert_eq!(rejected.preedit, full.preedit);
+        assert_eq!(rejected.version, full.version + 1);
+        input.key("backspace", "", c).unwrap();
+        assert_eq!(input.key("enter", "", c).unwrap().commit, prefix);
+    }
+
+    #[test]
+    fn 翻訳待ちの取消と破棄で通信を終了し次の入力先に残さない() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend();
+        let c = &mut SharedConverter {
+            backend: &backend,
+            read_only: true,
+        };
+        for discard in [false, true] {
+            let mut input = draft(&dir, listener.local_addr().unwrap().port());
+            input.key("a", "", c).unwrap();
+            assert!(input.key("ctrl-t", "", c).unwrap().preedit.ends_with('…'));
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            socket.read_exact(&mut [0; 1]).unwrap();
+            if !discard {
+                assert_eq!(input.key("ctrl-g", "", c).unwrap().preedit, "[JA → EN] あ");
+            }
+            let r = input.session.discard();
+            assert!(input.finish(r, true).commit.is_empty());
+            socket.read_to_end(&mut Vec::new()).unwrap();
+            assert!(!input.waiting() && !input.drafting());
+            assert_eq!(input.key("i", "", c).unwrap().commit, "い");
+        }
     }
 }

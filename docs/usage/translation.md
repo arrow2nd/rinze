@@ -28,7 +28,7 @@ languages = ["en", "ko", "zh", "fr"]
 ```
 
 - `port` は必須で、接続先は `127.0.0.1` に固定する。信頼できるローカルの llama-server のポートを指定する。未設定や設定不備の場合は翻訳を開始しない。
-- `target` と `languages` の既定値は上記のとおり。既定の翻訳先を一覧に含める。[公式の言語コード](https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF#supported-languages)から日本語以外を指定できる。`zh` は簡体字（`zh-hans`）を表す。繁体字には `zh-hant` を使う。
+- `target` と `languages` の既定値は上記のとおり。既定の翻訳先を一覧に含める。同じ言語コードを複数回指定した場合は最初の位置だけを使う。[公式の言語コード](https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF#supported-languages)から日本語以外を指定できる。`zh` は簡体字（`zh-hans`）を表す。繁体字には `zh-hant` を使う。
 - 言語を切り替えると、そのコードだけを Linux では `$XDG_STATE_HOME/rinze/translation-target`（既定は `~/.local/state/rinze/translation-target`）、macOS では設定ファイルと同じディレクトリの `translation-target` に保存する。再起動後も前回の翻訳先を使い、一覧から外れた場合は `target` に戻る。
 
 ## 文を入力する
@@ -37,6 +37,8 @@ languages = ["en", "ko", "zh", "fr"]
 2. `Asita Space ha Toukyou Space desu.` と打つ（区切りの空白は打たない）。`[JA → EN] 明日は東京です。` になる。英数字は `l` で ASCII に入り、`C-j` でかなに戻る。下書き末尾の文字は Backspace で消せる。
 3. 必要なら `Tab` で次、`Shift-Tab` で前の言語へ切り替える。設定順に循環する。見出し・変換・予測候補の操作中は SKK 側のキー操作を優先する。
 4. もう一度 `C-t` を押すと、文全体を一度に翻訳する。`…` の間は Enter で確定できない。訳が `▼` の後ろに出たら Enter で訳だけを挿入する。
+
+下書きは編集中の表示を含めて UTF-8 で 8192 バイトまで入力できる。上限を超える操作は受け付けず、直前の状態を保つ。Backspace で短くするか、原文を確定して文を分ける。
 
 推論中や訳の表示中に `C-g` を押すと原文の編集に戻る。別の文字を打つか翻訳先を変えても旧訳は破棄される。翻訳に失敗した場合も原文が残る。編集時に変換中の語がなければ Enter で原文を挿入し、`C-g` で下書きを破棄する。語の編集中の Enter と `C-g` は通常の SKK 確定・取消に使う。
 

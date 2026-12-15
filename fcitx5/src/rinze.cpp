@@ -757,8 +757,15 @@ void RinzeState::updateCachedState() {
             translationTimer_ = engine_.eventLoop().addTimeEvent(
                 CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + interval, 0,
                 [this](fcitx::EventSourceTime *, uint64_t) {
-                    if (ic_.hasFocus() && shown_ && rinze_response_translating(shown_.get())) {
-                        press("translation-poll");
+                    if (!shown_ || !rinze_response_translating(shown_.get())) {
+                        return true;
+                    }
+                    const auto caps = ic_.capabilityFlags();
+                    if (!ic_.hasFocus() || caps.test(CapabilityFlag::Password) ||
+                        caps.test(CapabilityFlag::Sensitive) || engine_.direct(ic_)) {
+                        focusOut();
+                    } else {
+                        apply(rinze_client_key(client_.get(), "translation-poll", nullptr, 0));
                     }
                     return true;
                 });
@@ -800,7 +807,9 @@ bool RinzeState::press(const std::string &key) {
         }
     }
     auto *response = rinze_client_key(client_.get(), key.c_str(), surrounding, cursor);
-    if (engine_.debug()) {
+    if (key == "ctrl-t" || (shown_ && rinze_response_drafting(shown_.get()))) {
+        diagnosis_.clear();
+    } else if (engine_.debug()) {
         const char *left = "";
         auto origin = rinze_client_left_context(client_.get(), &left);
         diagnosis_ = surrounding ? std::string("左文脈 (") + leftContextName(origin) + "): " + left
@@ -824,6 +833,7 @@ void RinzeState::discard() {
 }
 
 void RinzeState::focusOut() {
+    diagnosis_.clear();
     if (shown_ && (!idle() || mode() != RINZE_MODE_ASCII)) {
         apply(rinze_client_discard_to(client_.get(), RINZE_MODE_ASCII), false);
     }

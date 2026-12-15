@@ -114,6 +114,8 @@ local function connect(session)
 end
 
 local function disconnect(session)
+  session.pending = nil
+  session.resume_poll = nil
   if session.chan then
     pcall(session.chan.close, session.chan)
     session.chan = nil
@@ -449,23 +451,26 @@ end
 
 local function poll_translation(session, res, render)
   session.pending = res.translating and res or nil
-  if res.translating then
-    local chan = session.chan
-    vim.defer_fn(function()
-      if
-        session.pending ~= res
-        or session.chan ~= chan
-        or not session.enabled
-        or not session.surface.accepts_keys()
-      then
-        return
-      end
-      local ok, next_res = pcall(request, session, 'key', 'translation-poll', '')
-      if ok and session.pending == res then
-        render(session, next_res)
-      end
-    end, 80)
+  session.resume_poll = nil
+  if not res.translating then
+    return
   end
+  local chan = session.chan
+  local function poll()
+    if session.pending ~= res or session.chan ~= chan or not session.enabled then
+      return
+    end
+    if not session.surface.accepts_keys() then
+      -- i_CTRL-O で一時的に抜けた場合だけ、復帰後に同じ応答の確認を続ける。
+      session.resume_poll = poll
+      return
+    end
+    local ok, next_res = pcall(request, session, 'key', 'translation-poll', '')
+    if ok and session.pending == res and session.chan == chan then
+      render(session, next_res)
+    end
+  end
+  vim.defer_fn(poll, 80)
 end
 
 local function show(session, res, left_after_commit)
@@ -762,10 +767,10 @@ local function commit_or_hold(session, commit)
   end
 end
 
-local function choose(version, word)
+local function choose(version, word, translate)
   local session = sessions.i
   local left = session.surface.left_context()
-  local ok, res = pcall(request, session, 'choose', version, word, left)
+  local ok, res = pcall(request, session, translate and 'translate-choice' or 'choose', version, word, left)
   if not ok then
     vim.notify(tostring(res), vim.log.levels.ERROR)
     return
@@ -881,6 +886,10 @@ function insert.attach(session)
   local group = vim.api.nvim_create_augroup('rinze', { clear = true })
   local function sync_insert()
     sync(session)
+    if session.resume_poll and insert.accepts_keys() then
+      vim.schedule(session.resume_poll)
+      session.resume_poll = nil
+    end
   end
   -- ModeChanged は InsertEnter のあとに起きるので、InsertEnter で割り当てを置くプラグインより後に置ける。
   -- 同じ文字で始まる長い割り当てより後に置いた <nowait> だけが、続きを待たずに働く

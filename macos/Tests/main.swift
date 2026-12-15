@@ -36,6 +36,14 @@ expect(key(KeyCode.backspace, "\u{7f}"), "backspace", "BackSpace")
 expect(key(KeyCode.tab, "\t"), "tab", "Tab")
 expect(key(KeyCode.tab, "\u{19}", ignoring: "\t", .shift), "shift-tab", "Shift-Tab")
 
+let heldShift = shiftTap(held: nil, keyCode: 56, modifiers: .shift)
+expect(heldShift.held, 56, "左 Shift の押下")
+expect(heldShift.select, false, "押下時点では選択しない")
+expect(shiftTap(held: heldShift.held, keyCode: 56, modifiers: []).select, true, "Shift 単押し")
+expect(shiftTap(held: nil, keyCode: 56, modifiers: []).select, false, "文字入力後の解放")
+expect(shiftTap(held: 56, keyCode: 60, modifiers: []).select, false, "左右の Shift の併用")
+expect(shiftTap(held: nil, keyCode: 60, modifiers: [.shift, .command]).held, nil, "Cmd 併用")
+
 // Ctrl の組み合わせ
 expect(key(17, "\u{14}", ignoring: "t", .control), "ctrl-t", "C-t")
 expect(key(40, "\u{b}", ignoring: "k", .control), "ctrl-k", "C-k")

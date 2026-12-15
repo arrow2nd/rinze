@@ -258,6 +258,16 @@ void typing(Instance *instance) {
     FCITX_ASSERT(t.press("Control+g"));
     FCITX_ASSERT(t.preedit().empty());
 
+    FCITX_ASSERT(t.press("Control+t"));
+    t.type("Asi");
+    t.ic()->focusOut();
+    t.ic()->focusIn();
+    FCITX_ASSERT(t.preedit().empty());
+    FCITX_ASSERT(t.press("Control+j"));
+    FCITX_ASSERT(t.press("Control+t"));
+    FCITX_ASSERT(t.preedit() == "[JA → EN] ") << t.preedit();
+    FCITX_ASSERT(t.press("Control+g"));
+
     // 次の文字で確定し、その文字はかなとして打つ
     t.type("Asita");
     t.press("space");
