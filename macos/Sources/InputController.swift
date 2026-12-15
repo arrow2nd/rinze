@@ -64,8 +64,7 @@ final class RinzeInputController: IMKInputController {
                 guard let owner, (self.client() as AnyObject?) === owner,
                     !IsSecureEventInputEnabled(), !Service.shared.directApps.contains(self.app)
                 else {
-                    self.diagnosis = ""
-                    self.apply(rinze_client_discard_to(self.connection, RINZE_MODE_ASCII), announce: false)
+                    self.forgetSensitive()
                     return
                 }
                 self.apply(rinze_client_key(self.connection, "translation-poll", nil, 0))
@@ -77,6 +76,25 @@ final class RinzeInputController: IMKInputController {
         showsCandidates = rinze_response_candidate_count(shown) > 0
     }
 
+    // 機密入力中は応答を待たず、未確定入力と遅延確定を接続ごと破棄する。
+    private func forgetSensitive() {
+        shiftKey = nil
+        guard !idle || !diagnosis.isEmpty || !notice.isEmpty else { return }
+        diagnosis = ""
+        if !idle || !notice.isEmpty {
+            rinze_client_free(connection)
+            connection = rinze_client_new(Service.shared.handle)
+            rinze_response_free(shown)
+            shown = nil
+            notice = ""
+            updateCachedState()
+        }
+        modeTimer?.invalidate()
+        modeFlash = ""
+        render()
+        Panel.shared.hide(owner: self)
+    }
+
     override func recognizedEvents(_ sender: Any!) -> Int {
         Int(NSEvent.EventTypeMask([.keyDown, .flagsChanged]).rawValue)
     }
@@ -84,9 +102,11 @@ final class RinzeInputController: IMKInputController {
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         let held = shiftKey
         shiftKey = nil
-        guard let event, !IsSecureEventInputEnabled(),
-            !Service.shared.directApps.contains(app)
-        else {
+        if IsSecureEventInputEnabled() {
+            forgetSensitive()
+            return false
+        }
+        guard let event, !Service.shared.directApps.contains(app) else {
             return false
         }
         let predicting = shown.map { rinze_response_prediction_count($0) > 0 } ?? false
@@ -125,6 +145,10 @@ final class RinzeInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         active = true
+        if IsSecureEventInputEnabled() {
+            forgetSensitive()
+            return
+        }
         cachedApp = client()?.bundleIdentifier()
         if shown == nil {
             apply(rinze_client_discard_to(connection, RINZE_MODE_ASCII), announce: false)
@@ -188,7 +212,7 @@ final class RinzeInputController: IMKInputController {
         let surrounding = Service.shared.debug || !passthrough ? leftSurrounding() : nil
         let response = rinze_client_key(
             connection, key, surrounding?.text, surrounding?.cursor ?? 0)
-        if key == "ctrl-t" || shown.map({ rinze_response_drafting($0) }) == true {
+        if key == "ctrl-t" || shown.map({ rinze_response_translation_active($0) }) == true {
             diagnosis = ""
         } else if Service.shared.debug {
             var left: UnsafePointer<CChar>?
@@ -201,7 +225,9 @@ final class RinzeInputController: IMKInputController {
     }
 
     private func flush() {
-        if !idle {
+        if IsSecureEventInputEnabled() {
+            forgetSensitive()
+        } else if !idle {
             apply(rinze_client_flush(connection))
         }
     }
@@ -269,6 +295,10 @@ final class RinzeInputController: IMKInputController {
     }
 
     private func render() {
+        if IsSecureEventInputEnabled() && (!idle || !diagnosis.isEmpty || !notice.isEmpty) {
+            forgetSensitive()
+            return
+        }
         guard let client = client() else {
             return
         }

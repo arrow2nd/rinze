@@ -126,6 +126,26 @@ impl<'m> Zenz<'m> {
         })
     }
 
+    /// 非公開の変換は、エラーやパニックでも次の依頼の前に推論状態を無効化する。
+    pub fn private<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+        struct Reset<'a, 'm>(&'a mut Zenz<'m>);
+
+        impl Drop for Reset<'_, '_> {
+            fn drop(&mut self) {
+                let zenz = &mut self.0;
+                zenz.last_prompt.fill(LlamaToken(0));
+                zenz.last_prompt.clear();
+                zenz.last_prompt_logits.fill(0.0);
+                zenz.last_prompt_logits.clear();
+                zenz.batch.clear();
+                zenz.ctx.clear_kv_cache();
+            }
+        }
+
+        let reset = Reset(self);
+        run(reset.0)
+    }
+
     /// プロンプトを seq 0 に評価し、末尾トークンの logits を `self.last_prompt_logits` へ用意する。
     /// 直前と全く同じプロンプトなら seq 0 の KV キャッシュと logits を再利用し、decode を省く。
     fn eval_prompt(&mut self, prompt: &[LlamaToken]) -> Result<()> {
@@ -466,6 +486,37 @@ fn to_katakana(c: char) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 非公開の採点と生成の後は次の依頼に推論状態を残さない() {
+        let Ok(path) = std::env::var("RINZE_MODEL") else {
+            return;
+        };
+        let model = Model::load(path.as_ref()).unwrap();
+        let mut zenz = Zenz::new(&model, 8).unwrap();
+        let words = ["秘密".to_owned(), "秘蜜".to_owned()];
+        let score = |z: &mut Zenz<'_>| z.score("下書き", "ひみつ", &words).unwrap();
+        let cleared = |z: &Zenz<'_>| {
+            assert!(z.last_prompt.is_empty());
+            assert!(z.last_prompt_logits.is_empty());
+            assert_eq!(z.batch.n_tokens(), 0);
+            assert!((0..N_SEQ_MAX).all(|seq| z.ctx.kv_cache_seq_pos_max(seq as i32) < 0));
+        };
+        let expected = zenz.private(score);
+        cleared(&zenz);
+        zenz.private(|z| z.generate("下書き", "ひみつ", 8)).unwrap();
+        cleared(&zenz);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            zenz.private(|z| {
+                score(z);
+                panic!("非公開処理の中断");
+            });
+        }));
+        assert!(result.is_err());
+        cleared(&zenz);
+        assert_eq!(score(&mut zenz), expected);
+        assert!(!zenz.last_prompt.is_empty());
+    }
 
     #[test]
     fn 左文脈と読みからプロンプトの区切りと制御文字を取り除く() {

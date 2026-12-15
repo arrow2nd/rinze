@@ -24,6 +24,9 @@ impl Input {
     pub(super) fn drafting(&self) -> bool {
         self.draft.is_some()
     }
+    pub(super) fn previewing(&self) -> bool {
+        matches!(self.translation, Some(Translation::Preview(_)))
+    }
     pub(super) fn waiting(&self) -> bool {
         matches!(self.translation, Some(Translation::Waiting(_)))
     }
@@ -132,7 +135,7 @@ impl Input {
         if let Some(draft) = &self.draft
             && draft.text.len()
                 + r.commit.len()
-                + r.preedit.len()
+                + r.preedit.len().max(self.session.direct_flush_len())
                 + r.minibuffer
                     .as_ref()
                     .map_or(0, |m| m.text.len() + m.preedit.len())
@@ -409,6 +412,7 @@ mod tests {
         };
         input.key("a", "", converter).unwrap();
         input.translation = Some(Translation::Preview("A".into()));
+        assert!(input.previewing());
         assert_eq!(
             input.key("ctrl-g", "", converter).unwrap().preedit,
             "[JA → EN] あ"
@@ -454,6 +458,29 @@ mod tests {
         assert_eq!(rejected.version, full.version + 1);
         input.key("backspace", "", c).unwrap();
         assert_eq!(input.key("enter", "", c).unwrap().commit, prefix);
+    }
+
+    #[test]
+    fn 確定時に展開する子音も下書きの上限に含める() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend();
+        let c = &mut SharedConverter {
+            backend: &backend,
+            read_only: true,
+        };
+        for remaining in [1, 2, 3] {
+            let mut input = draft(&dir, 8000);
+            let mut expected = "a".repeat(MAX_BYTES - remaining);
+            input.draft.as_mut().unwrap().text = expected.clone();
+            let r = input.key("n", "", c).unwrap();
+            assert!(r.commit.is_empty());
+            assert_eq!(r.annotation.is_some(), remaining < 3);
+            if remaining == 3 {
+                expected.push('ん');
+            }
+            let r = input.session.flush(c);
+            assert_eq!(input.finish(r, false).commit, expected);
+        }
     }
 
     #[test]

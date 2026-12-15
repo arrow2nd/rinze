@@ -104,6 +104,9 @@ bool rinze_response_handled(const RinzeResponse *response);
 // 翻訳の下書きを編集中か。
 bool rinze_response_drafting(const RinzeResponse *response);
 
+// 下書き、翻訳待ち、訳のプレビューのいずれかを表示中か。
+bool rinze_response_translation_active(const RinzeResponse *response);
+
 // 翻訳が完了するまで translation-poll を送る。
 bool rinze_response_translating(const RinzeResponse *response);
 

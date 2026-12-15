@@ -176,6 +176,7 @@ public:
     void flush();
     void discard();
     void focusOut();
+    void forgetSensitive();
     void switchMode(RinzeMode mode);
     void connect();
     void startupFinished(RinzeStatus status, const char *message);
@@ -418,6 +419,18 @@ public:
                     state(ic)->restoreNotice();
                 }
             });
+        // フォーカスを保ったまま機密欄に切り替わる場合は、次の打鍵を待たずに破棄する。
+        capabilityWatcher_ = instance_->watchEvent(
+            fcitx::EventType::InputContextCapabilityAboutToChange, fcitx::EventWatcherPhase::PreInputMethod,
+            [this](fcitx::Event &event) {
+                auto &change = static_cast<fcitx::CapabilityAboutToChangeEvent &>(event);
+                auto *ic = change.inputContext();
+                const auto caps = change.newFlags();
+                if ((caps.test(CapabilityFlag::Password) || caps.test(CapabilityFlag::Sensitive)) &&
+                    instance_->inputMethodEngine(ic) == this) {
+                    state(ic)->forgetSensitive();
+                }
+            });
         // fcitx5 の既定の入力メソッド切替が Shift を処理する前に単押しを判定する。
         shiftWatcher_ = instance_->watchEvent(
             fcitx::EventType::InputContextKeyEvent, fcitx::EventWatcherPhase::PreInputMethod,
@@ -498,7 +511,13 @@ public:
                     fcitx::InputContextEvent &event) override {
         auto *s = state(event.inputContext());
         if (event.type() == fcitx::EventType::InputContextSwitchInputMethod) {
-            s->flush();
+            // パスワード欄への切替では、打鍵が届く前に入力メソッド自体が無効になる。
+            const auto &change = static_cast<fcitx::InputContextSwitchInputMethodEvent &>(event);
+            if (change.reason() == fcitx::InputMethodSwitchedReason::CapabilityChanged) {
+                s->forgetSensitive();
+            } else {
+                s->flush();
+            }
         } else {
             s->focusOut();
         }
@@ -513,13 +532,12 @@ public:
                   fcitx::KeyEvent &event) override {
         const auto &key = event.key();
         auto *s = state(event.inputContext());
-        if (event.isRelease() || key.isModifier()) {
+        const auto caps = event.inputContext()->capabilityFlags();
+        if (caps.test(CapabilityFlag::Password) || caps.test(CapabilityFlag::Sensitive)) {
+            s->forgetSensitive();
             return;
         }
-        // 打鍵を rinzed に送ると読みと語が学習の履歴に残るので、残してはいけない入力欄では送らない
-        const auto caps = event.inputContext()->capabilityFlags();
-        if (caps.test(CapabilityFlag::Password) || caps.test(CapabilityFlag::Sensitive) ||
-            direct(*event.inputContext())) {
+        if (event.isRelease() || key.isModifier() || direct(*event.inputContext())) {
             return;
         }
         auto name = rinzeKey(key);
@@ -722,6 +740,7 @@ private:
     std::unique_ptr<fcitx::EventSourceTime> startupTimer_;
     fcitx::TrackableObjectReference<InputContext> waiting_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> panelWatcher_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> capabilityWatcher_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> shiftWatcher_;
 };
 
@@ -761,8 +780,9 @@ void RinzeState::updateCachedState() {
                         return true;
                     }
                     const auto caps = ic_.capabilityFlags();
-                    if (!ic_.hasFocus() || caps.test(CapabilityFlag::Password) ||
-                        caps.test(CapabilityFlag::Sensitive) || engine_.direct(ic_)) {
+                    if (caps.test(CapabilityFlag::Password) || caps.test(CapabilityFlag::Sensitive)) {
+                        forgetSensitive();
+                    } else if (!ic_.hasFocus() || engine_.direct(ic_)) {
                         focusOut();
                     } else {
                         apply(rinze_client_key(client_.get(), "translation-poll", nullptr, 0));
@@ -797,8 +817,10 @@ bool RinzeState::press(const std::string &key) {
     const bool sensitive =
         caps.test(CapabilityFlag::Password) || caps.test(CapabilityFlag::Sensitive);
     if (sensitive) {
-        missing = "sensitive";
-    } else if (caps.test(CapabilityFlag::SurroundingText)) {
+        forgetSensitive();
+        return false;
+    }
+    if (caps.test(CapabilityFlag::SurroundingText)) {
         const auto &s = ic_.surroundingText();
         missing = "invalid";
         if (s.isValid()) {
@@ -807,7 +829,7 @@ bool RinzeState::press(const std::string &key) {
         }
     }
     auto *response = rinze_client_key(client_.get(), key.c_str(), surrounding, cursor);
-    if (key == "ctrl-t" || (shown_ && rinze_response_drafting(shown_.get()))) {
+    if (key == "ctrl-t" || (shown_ && rinze_response_translation_active(shown_.get()))) {
         diagnosis_.clear();
     } else if (engine_.debug()) {
         const char *left = "";
@@ -830,6 +852,22 @@ void RinzeState::discard() {
     if (!idle()) {
         apply(rinze_client_discard(client_.get()));
     }
+}
+
+void RinzeState::forgetSensitive() {
+    shift_ = FcitxKey_None;
+    if (idle() && diagnosis_.empty() && notice_.empty()) {
+        return;
+    }
+    diagnosis_.clear();
+    if (!idle() || !notice_.empty()) {
+        // 応答を待たずに接続ごと捨て、遅れて届く確定も次の入力に渡さない。
+        client_.reset(rinze_client_new(engine_.service()));
+        shown_.reset();
+        notice_.clear();
+        updateCachedState();
+    }
+    render();
 }
 
 void RinzeState::focusOut() {

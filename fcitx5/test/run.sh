@@ -41,6 +41,21 @@ RINZE_SOCKET=$dir/t.sock RINZE_RINZED=$dir/not-launched RINZE_FCITX_DEBUG=1 \
   RINZE_TEST_HISTORY=$dir/t-history.tsv RINZE_TEST_RINZED_PID=$typing_rinzed RINZE_DIRECT_PROGRAMS=$dir/t-direct-programs \
   "$testrinze" typing
 
+echo "--- 単語翻訳中の診断と機密入力への切替"
+translation() {
+  RINZE_SOCKET=$dir/t.sock RINZE_RINZED=$dir/not-launched RINZE_FCITX_DEBUG=1 \
+    RINZE_TEST_CONFIG=$dir/config/rinze/config.toml "$testrinze" translation >>"$dir/translation.log" 2>&1 || {
+    cat "$dir/translation.log"
+    exit 1
+  }
+}
+translation
+RINZE_TEST_CANCEL=1 translation
+if grep -q 'PRIVATE-SURROUNDING' "$dir/translation.log"; then
+  echo "翻訳中の周辺文が診断に含まれる" >&2
+  exit 1
+fi
+
 echo "--- 自動起動"
 mkdir -p "$dir/a-state" "$dir/a-data"
 XDG_STATE_HOME=$dir/a-state XDG_DATA_HOME=$dir/a-data RINZE_SOCKET=$dir/a.sock RINZE_RINZED=$rinzed \

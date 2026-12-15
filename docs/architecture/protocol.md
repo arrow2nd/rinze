@@ -23,6 +23,7 @@
 | --- | --- |
 | `handled` | `false` の場合、フロントエンドは `commit` を挿入したうえで元のキーを通常の処理へフォールバックする |
 | `drafting` | 翻訳の下書き中。ASCII も含めて打鍵を送り、確定した語を下書きへ蓄積する |
+| `translation_preview` | 単語または下書きの訳をプレビュー中。下書き・翻訳待ちと同様に周辺文の診断表示とログ出力を抑止する |
 | `translating` | `key("ctrl-t", left_context)` または `translate-choice` で開始した推論の待機中。この間だけ `key("translation-poll", "")` を定期的に送り、同じ接続で表示を更新する |
 | `commit` | 確定して入力先へ挿入する文字列 |
 | `preedit` | 現在の未確定文字列（例: `▽あし`、`▼明日`） |

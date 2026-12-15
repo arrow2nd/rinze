@@ -368,7 +368,9 @@ impl Backend {
         let left_context = left_context.to_string();
         self.with_scorer(move |scorer| {
             if private {
-                return scorer.zenz.score(&left_context, &reading, &surfaces);
+                return scorer
+                    .zenz
+                    .private(|z| z.score(&left_context, &reading, &surfaces));
             }
             if let Some(scored) = scorer.last.as_ref().filter(|s| {
                 s.left_context == left_context && s.reading == reading && s.surfaces == surfaces
@@ -404,9 +406,14 @@ impl Backend {
         let reading = format!("{stem_reading}{okuri}");
         let started = Instant::now();
         let (left_context, asked) = (query.left_context.to_string(), reading.clone());
-        let generated = match self
-            .with_scorer(move |scorer| scorer.zenz.generate(&left_context, &asked, GENERATE_WIDTH))
-        {
+        let generated = match self.with_scorer(move |scorer| {
+            let generate = |z: &mut Zenz<'_>| z.generate(&left_context, &asked, GENERATE_WIDTH);
+            if private {
+                scorer.zenz.private(generate)
+            } else {
+                generate(&mut scorer.zenz)
+            }
+        }) {
             Ok(g) => g,
             Err(e) => {
                 if !private {
@@ -627,6 +634,7 @@ enum DispatchResult {
     Response {
         response: Response,
         translating: bool,
+        previewing: bool,
         drafting: bool,
     },
     Lookup {
@@ -709,6 +717,7 @@ fn dispatch(
     Ok(DispatchResult::Response {
         response,
         translating: input.waiting(),
+        previewing: input.previewing(),
         drafting: input.drafting(),
     })
 }
@@ -730,10 +739,11 @@ fn write_rpc_reply(
         Ok(DispatchResult::Response {
             response: r,
             translating: waiting,
+            previewing,
             drafting,
         }) => {
             mp::write_nil(w)?;
-            write_response(w, &r, waiting, drafting)
+            write_response(w, &r, waiting, previewing, drafting)
         }
         Ok(DispatchResult::Lookup { words, key }) => {
             mp::write_nil(w)?;
@@ -760,9 +770,12 @@ fn write_response(
     w: &mut impl Write,
     r: &Response,
     waiting: bool,
+    previewing: bool,
     drafting: bool,
 ) -> io::Result<()> {
-    mp::write_map_len(w, 13)?;
+    mp::write_map_len(w, 14)?;
+    mp::write_str(w, "translation_preview")?;
+    mp::write_bool(w, previewing)?;
     mp::write_str(w, "translating")?;
     mp::write_bool(w, waiting)?;
     mp::write_str(w, "drafting")?;

@@ -82,6 +82,7 @@ struct CandidateFfi {
 pub struct RinzeResponse {
     handled: bool,
     translating: bool,
+    translation_preview: bool,
     drafting: bool,
     passthrough: bool,
     idle: bool,
@@ -222,6 +223,7 @@ impl From<Response> for RinzeResponse {
         RinzeResponse {
             handled: response.handled,
             translating: response.translating,
+            translation_preview: response.translation_preview,
             drafting: response.drafting,
             passthrough: response.passthrough,
             idle,
@@ -495,6 +497,14 @@ pub unsafe extern "C" fn rinze_response_handled(response: *const RinzeResponse) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rinze_response_drafting(response: *const RinzeResponse) -> bool {
     read(response, false, |r| r.drafting)
+}
+
+/// 下書き、翻訳待ち、訳のプレビューのいずれかを表示中か。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rinze_response_translation_active(response: *const RinzeResponse) -> bool {
+    read(response, false, |r| {
+        r.drafting || r.translating || r.translation_preview
+    })
 }
 
 /// 翻訳が完了するまで translation-poll を送る。

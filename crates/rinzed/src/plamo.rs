@@ -242,8 +242,53 @@ mod tests {
         assert_eq!(duplicate.target, "ko");
         duplicate.cycle(true);
         assert_eq!(duplicate.target, "en");
+        duplicate.cycle(true);
+        assert_eq!(duplicate.target, "ko");
+        duplicate.cycle(false);
+        assert_eq!(duplicate.target, "en");
         duplicate.cycle(false);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "ko");
+    }
+
+    #[test]
+    fn 取消後は応答を待たずに四枠すべてを再利用できる() {
+        // 同時実行数の上限はプロセスで共有するため、他のテストの通信から隔離する。
+        if std::env::var_os("RINZE_TEST_SLOTS").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "plamo::tests::取消後は応答を待たずに四枠すべてを再利用できる",
+                ])
+                .env("RINZE_TEST_SLOTS", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let settings =
+            Settings::parse(&format!("[translation]\nport={port}"), PathBuf::new()).unwrap();
+        let start = || settings.start("文".into(), false);
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            let mut jobs = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while jobs.len() < 4 {
+                assert!(Instant::now() < deadline);
+                if let Some(job) = start() {
+                    jobs.push(job);
+                    let (mut s, _) = listener.accept().unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    s.read_exact(&mut [0; 1]).unwrap();
+                    sockets.push(s);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert!(start().is_none());
+            drop(jobs);
+        }
     }
 
     #[test]

@@ -403,6 +403,17 @@ impl Session {
         }
     }
 
+    /// 直接入力中の未確定ローマ字が確定時に占めるバイト数。見出しは表示の「▽」が展開分を含む。
+    pub fn direct_flush_len(&self) -> usize {
+        match &self.input {
+            Input::Kana(KanaInput {
+                phase: Phase::Direct { roman },
+                script,
+            }) if !roman.is_empty() => script.render(roman.peek_flush()).len(),
+            _ => 0,
+        }
+    }
+
     /// 翻訳中は候補や注釈を表示しない。元のセッションには選択状態を残す。
     pub fn translation_view(&mut self, preview: bool) -> Response {
         self.version += 1;
