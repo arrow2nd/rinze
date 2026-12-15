@@ -56,9 +56,35 @@ nix build .#checks.aarch64-darwin.rinze-macos -L
 
 キー変換、左文脈の抽出範囲、直接入力アプリの設定管理など、InputMethodKit に依存しないロジックを単体テストで検証する。InputMethodKit を介した実際の打鍵やパネル・メニューバー表示は、ビルドしたアプリをインストールして手動で確認する。
 
-署名用の権限が App Sandbox、IMK 接続名、既定ソケットの例外に限定されていることも検査する。以下は macOS 実機で通常ビルドと Home Manager の各経路について確認する。
+署名用の権限が App Sandbox、IMK 接続名、既定ソケットの例外に限定されていることも検査する。
 
-1. [導入手順](../install/macos.md)に従い、新規導入と旧版からの更新で署名と接続を確認する。Nix ではストア内のアプリにも `sh macos/sign.sh "result/Library/Input Methods/rinze.app" macos/rinze.entitlements --verify` を実行する。
+#### 完成品の署名
+
+macOS 上でリポジトリのルートから実行する。通常版と Nix ストアの完成品について `codesign --verify --strict` を実行し、署名に埋め込まれた権限全体を `macos/rinze.entitlements` と照合する。App Sandbox が真であることも確認する。検査はアプリの再署名・起動・登録を行わない。
+
+```sh
+nix develop -c macos/build.sh
+store=$(nix build .#rinze-macos --no-link --print-out-paths)
+python3 macos/Tests/sandbox.py --verify "$store"
+```
+
+#### 隔離環境での接続試験
+
+使い捨ての macOS VM などに、試験専用の標準ユーザー `rinze-sandbox-test` を用意してログインする。個人データを置かず、rinze、rinzed、Neovim プラグイン、LaunchAgent を導入していない環境を使う。Xcode のコマンドラインツール、Python 3、`trash` が必要である。通常のテストやビルドからは実行しない。
+
+```sh
+python3 macos/Tests/sandbox.py --isolated-network-test
+```
+
+専用ユーザー以外では実行できない。`~/Library/Caches/rinze` が既に存在する場合は、ソケットやリンクを含めて内容に触れずに中止する。既存環境を削除して再試行せず、新しい試験環境を使う。
+
+試験用の別バンドルを本番と同じ権限で署名・検証し、親プロセスが作成した 2 個の Unix ソケットと `127.0.0.1` の動的ポートだけを使う。試験前に親から全リスナーへの接続を確認する。試験プロセスから既定ソケットへの接続が成功し、隣接ソケットと TCP がいずれも `EPERM` または `EACCES` で拒否された場合に限り合格とする。通信内容は送信しない。試験ディレクトリは終了時に `trash` で移す。OS が作成する試験アプリのコンテナは残り得る。
+
+#### 実機での手動確認
+
+隔離試験は IMK 登録、実際の変換、Home Manager の配置処理を検証しない。以下はテスト用の環境で通常ビルドと Home Manager の各経路について確認する。
+
+1. [導入手順](../install/macos.md)に従い、新規導入と旧版からの更新で署名と接続を確認する。`--register` が成功し、システム設定で入力ソースを追加・選択できることを確認する。
 2. アクティビティモニタの「サンドボックス」列で入力メソッドが有効であることを確認する。`log stream --predicate 'process == "rinze" OR (eventMessage CONTAINS "rinze" AND eventMessage CONTAINS "deny")'` で IMK 登録・ソケット接続の拒否を調べる。
 3. テキストエディットで `C-j`、かな入力、変換、候補選択、確定、辞書登録を試す。直接入力の設定が再起動後も残り、Neovim と同じプロセス・ユーザー辞書を使い、再ログイン後も登録語と学習履歴が残ることを確認する。
 4. テスト用アカウントで他のクライアントと LaunchAgent を停止し、接続検査が非ゼロで終了し、打鍵が入力先に渡り、別のデーモンが起動しないことを確認する。常駐を再開して変換が復旧することを確認する。
