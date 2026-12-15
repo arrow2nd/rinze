@@ -162,10 +162,14 @@ impl Client {
         {
             self.connection = None;
         }
+        // 初回接続のモード設定では破棄すべき入力がないため、従来どおり次の打鍵で応答を待つ。
+        let connected = self.connection.is_some();
         match self.call("discard", &[mode_name(target)]) {
-            Err(Error::Delayed(message)) => {
+            Err(Error::Delayed(_)) if connected => {
                 self.connection = None;
-                Err(Error::Lost(message))
+                Err(Error::Lost(
+                    "rinzed が応答しないので、入力途中のものを捨てた".into(),
+                ))
             }
             result => result,
         }
