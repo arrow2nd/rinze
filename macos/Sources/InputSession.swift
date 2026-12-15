@@ -2,7 +2,20 @@
 final class InputSession {
     weak var owner: AnyObject?
     let connection: OpaquePointer?
+    var passthrough = true
     private let release: (OpaquePointer?) -> Void
+
+    enum KeyRoute {
+        case passThrough, startKana, send
+    }
+
+    // セキュア入力の解除時には activateServer が呼ばれない場合がある。
+    // 接続がない間も ASCII として扱い、接続や左文脈の取得より先に判定する。
+    static func route(_ key: String, current: InputSession?) -> KeyRoute {
+        guard current?.passthrough ?? true else { return .send }
+        guard key == "ctrl-j" else { return .passThrough }
+        return current == nil ? .startKana : .send
+    }
 
     init(owner: AnyObject, connection: OpaquePointer?, release: @escaping (OpaquePointer?) -> Void) {
         self.owner = owner

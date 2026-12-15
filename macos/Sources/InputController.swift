@@ -17,7 +17,6 @@ final class RinzeInputController: IMKInputController {
     private var session: InputSession?
     private var shown: OpaquePointer?
     private var mode: RinzeMode?
-    private var passthrough = false
     private var idle = true
     private var showsCandidates = false
     private var cachedApp: String?
@@ -48,7 +47,7 @@ final class RinzeInputController: IMKInputController {
         translationTimer?.invalidate()
         guard let shown else {
             mode = nil
-            passthrough = false
+            session?.passthrough = true
             idle = true
             showsCandidates = false
             return
@@ -67,7 +66,7 @@ final class RinzeInputController: IMKInputController {
             }
         }
         mode = rinze_response_mode(shown)
-        passthrough = rinze_response_passthrough(shown)
+        session?.passthrough = rinze_response_passthrough(shown)
         idle = rinze_response_idle(shown)
         showsCandidates = rinze_response_candidate_count(shown) > 0
     }
@@ -142,9 +141,6 @@ final class RinzeInputController: IMKInputController {
         var name = keyName(event)
         if predicting && name == "ctrl-j" { name = "tab" }
         if name == "ctrl-k" { name = predicting ? "shift-tab" : nil }
-        if passthrough && name != "ctrl-j" {
-            return false
-        }
         if showsCandidates {
             if event.keyCode == KeyCode.up {
                 name = "x"
@@ -226,8 +222,17 @@ final class RinzeInputController: IMKInputController {
     }
 
     private func press(_ key: String) -> Bool {
-        guard let request = openSession() else { return false }
-        let surrounding = Service.shared.debug || !passthrough ? leftSurrounding() : nil
+        switch InputSession.route(key, current: session) {
+        case .passThrough:
+            return false
+        case .startKana:
+            guard let request = openSession() else { return false }
+            return apply(rinze_client_discard_to(request.connection, RINZE_MODE_HIRAGANA), for: request)
+        case .send:
+            break
+        }
+        guard let request = session, isCurrent(request) else { return false }
+        let surrounding = Service.shared.debug || !request.passthrough ? leftSurrounding() : nil
         guard isCurrent(request) else { return true }
         let response = rinze_client_key(
             request.connection, key, surrounding?.text, surrounding?.cursor ?? 0)

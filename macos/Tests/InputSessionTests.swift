@@ -50,5 +50,27 @@ struct InputSessionTests {
         precondition(other.inserted.isEmpty && other.preview.isEmpty)
         receive("あ", "次") {}
         precondition(other.inserted == "あ" && other.preview == "次")
+
+        for reactivate in [false, true] {
+            let old = open()
+            session = old
+            precondition(InputSession.route("a", current: session) == .passThrough)
+            receive("遅延確定", "訳") { secure = true }
+            precondition(session == nil)
+            secure = false
+            if reactivate { session = open() }
+
+            // 通常キーは接続・文脈取得・送信のいずれにも進まない。
+            precondition(InputSession.route("a", current: session) == .passThrough)
+            let route = InputSession.route("ctrl-j", current: session)
+            precondition(route == (reactivate ? .send : .startKana))
+            if route == .startKana { session = open() }
+            session!.passthrough = false // かな開始の応答
+            precondition(!old.accepts(
+                current: session, client: field, active: active, secure: secure
+            ) { preconditionFailure("新しい接続を破棄した") })
+            precondition(InputSession.route("a", current: session) == .send)
+            precondition(other.inserted == "あ" && other.preview == "次")
+        }
     }
 }
