@@ -51,6 +51,7 @@ pub struct Zenz<'m> {
     batch: LlamaBatch<'static>,
     last_prompt: Vec<LlamaToken>,
     last_prompt_logits: Vec<f32>,
+    kv_cleared: bool,
 }
 
 /// 生成した表記と、その対数尤度。
@@ -123,6 +124,7 @@ impl<'m> Zenz<'m> {
             batch: LlamaBatch::new(N_CTX as usize, 1),
             last_prompt: Vec::new(),
             last_prompt_logits: Vec::new(),
+            kv_cleared: false,
         })
     }
 
@@ -139,6 +141,7 @@ impl<'m> Zenz<'m> {
                 zenz.last_prompt_logits.clear();
                 zenz.batch.clear();
                 zenz.ctx.clear_kv_cache();
+                zenz.kv_cleared = true;
             }
         }
 
@@ -159,7 +162,11 @@ impl<'m> Zenz<'m> {
             return Ok(());
         }
         self.last_prompt.clear();
-        self.ctx.clear_kv_cache();
+        // 非公開処理の終了時に全消去済みなら、直後の一度だけ重複を省く。
+        // バッチ構築や decode が失敗しても消去済みと扱わないよう、先にフラグを戻す。
+        if !std::mem::take(&mut self.kv_cleared) {
+            self.ctx.clear_kv_cache();
+        }
         self.batch.clear();
         for (i, &t) in prompt.iter().enumerate() {
             self.batch.add(t, i as i32, &[0], i + 1 == prompt.len())?;
@@ -497,6 +504,7 @@ mod tests {
         let words = ["秘密".to_owned(), "秘蜜".to_owned()];
         let score = |z: &mut Zenz<'_>| z.score("下書き", "ひみつ", &words).unwrap();
         let cleared = |z: &Zenz<'_>| {
+            assert!(z.kv_cleared);
             assert!(z.last_prompt.is_empty());
             assert!(z.last_prompt_logits.is_empty());
             assert_eq!(z.batch.n_tokens(), 0);
@@ -515,7 +523,10 @@ mod tests {
         assert!(result.is_err());
         cleared(&zenz);
         assert_eq!(score(&mut zenz), expected);
+        assert!(!zenz.kv_cleared);
         assert!(!zenz.last_prompt.is_empty());
+        zenz.score("別の入力先", "ひみつ", &words).unwrap();
+        assert_eq!(score(&mut zenz), expected);
     }
 
     #[test]
