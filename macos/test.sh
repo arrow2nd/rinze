@@ -10,3 +10,7 @@ ${SWIFTC:-env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcrun swiftc} -swift-version 
   -o "$out" \
   macos/Sources/Keys.swift macos/Sources/Modes.swift macos/Sources/DirectApps.swift macos/Tests/main.swift
 "$out" macos/Info.plist macos/Resources
+
+${SWIFTC:-env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcrun swiftc} -swift-version 5 \
+  -o "$out-session" macos/Sources/InputSession.swift macos/Tests/InputSessionTests.swift
+"$out-session"

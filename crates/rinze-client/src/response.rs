@@ -60,6 +60,9 @@ pub struct Minibuffer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub handled: bool,
+    pub translating: bool,
+    pub translation_preview: bool,
+    pub drafting: bool,
     pub commit: String,
     pub preedit: String,
     pub annotation: Option<String>,
@@ -95,6 +98,9 @@ impl Response {
         let Value::Map(entries) = value else {
             return Err("応答が map でない".into());
         };
+        let mut translating = false;
+        let mut translation_preview = false;
+        let mut drafting = false;
         let mut handled = false;
         let mut commit = String::new();
         let mut preedit = String::new();
@@ -111,6 +117,9 @@ impl Response {
                 continue;
             };
             match key {
+                "drafting" => drafting = v.as_bool().unwrap_or(false),
+                "translation_preview" => translation_preview = v.as_bool().unwrap_or(false),
+                "translating" => translating = v.as_bool().unwrap_or(false),
                 "handled" => handled = v.as_bool().unwrap_or(false),
                 "commit" => commit = take_string(v, "commit")?,
                 "preedit" => preedit = take_string(v, "preedit")?,
@@ -126,6 +135,9 @@ impl Response {
         }
         Ok(Response {
             handled,
+            translating,
+            translation_preview,
+            drafting,
             commit,
             preedit,
             annotation,

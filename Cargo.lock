@@ -470,6 +470,8 @@ dependencies = [
  "rmpv",
  "serde",
  "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]

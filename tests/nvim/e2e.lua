@@ -421,9 +421,20 @@ text, snaps = type_into({ '' }, 'iAsi' .. snapshot .. '<Tab>' .. snapshot .. '<C
 check('見出し入力中に確定履歴から予測候補をフロートに出す', snaps[1].list, '明日')
 check('Tab で予測候補を選ぶと未確定文字列に反映される', snaps[2].preedit, '▼明日')
 check('Enter で予測候補を確定できる', text, '明日')
+text, snaps = type_into({ '' }, 'iAsi<C-j>' .. snapshot .. '<C-g><C-k>' .. snapshot .. '<CR>')
+check('C-k で選んだ予測候補を確定する', text, '明日')
+check('予測中の C-j で次を選ぶ', snaps[1].preedit, '▼明日')
+check('予測中の C-k で前を選ぶ', snaps[2].preedit, '▼明日')
 
 _, snaps = type_into({ '駅で友達に' }, 'AATt' .. position_snapshot .. '<CR>')
 check('別の文脈では選び直した候補に引っぱられない', snaps[1].preedit, '▼会っt')
+
+text, snaps =
+  type_into({ '既存' }, 'A<C-t>Asi<C-j>' .. snapshot .. '<CR>ha<Tab>' .. snapshot .. '<S-Tab>lAI<C-j>desu.<CR>')
+check('下書き内でも予測を選べる', snaps[1].preedit, '[JA → EN] ▼明日')
+check('翻訳先の変更で原文を保つ', snaps[2].preedit, '[JA → KO] 明日は')
+check('原文確定まで既存の行を変更しない', snaps[2].buffer, '既存')
+check('英字を含めて原文を一度だけ挿入する', text, '既存明日はAIです。')
 
 if failures > 0 then
   print(failures .. ' 件失敗')
