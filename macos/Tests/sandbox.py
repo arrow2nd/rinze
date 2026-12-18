@@ -17,7 +17,7 @@ ENTITLEMENTS = MACOS / "rinze.entitlements"
 def verify(app):
     subprocess.run(["/usr/bin/codesign", "--verify", "--strict", app], check=True)
     embedded = subprocess.check_output(
-        ["/usr/bin/codesign", "-d", "--entitlements", "-", app]
+        ["/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", app]
     )
     actual = plistlib.loads(embedded)
     expected = plistlib.loads(ENTITLEMENTS.read_bytes())
