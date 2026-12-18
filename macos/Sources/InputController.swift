@@ -3,7 +3,6 @@ import Cocoa
 import InputMethodKit
 
 private let leftContextWindow = 80
-private let startupPollInterval: TimeInterval = 0.1
 private let modeFlashInterval: TimeInterval = 1
 
 private let preeditAttributes: [NSAttributedString.Key: Any] = [
@@ -27,7 +26,6 @@ final class RinzeInputController: IMKInputController {
     private var shiftKey: UInt16?
     private var active = false
     private var translationTimer: Timer?
-    private var startupTimer: Timer?
     private var modeTimer: Timer?
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
@@ -37,7 +35,6 @@ final class RinzeInputController: IMKInputController {
 
     deinit {
         translationTimer?.invalidate()
-        startupTimer?.invalidate()
         modeTimer?.invalidate()
         rinze_response_free(shown)
     }
@@ -98,7 +95,6 @@ final class RinzeInputController: IMKInputController {
     private func discardSession() {
         let previous = session
         session = nil
-        startupTimer?.invalidate()
         modeTimer?.invalidate()
         modeFlash = ""
         diagnosis = ""
@@ -304,9 +300,6 @@ final class RinzeInputController: IMKInputController {
             shown = nil
             updateCachedState()
             render()
-            if failure == RINZE_FAILURE_STARTING, isCurrent(request) {
-                watchStartup()
-            }
             return false
         }
         let commitPtr = rinze_response_commit(response)!
@@ -438,31 +431,6 @@ final class RinzeInputController: IMKInputController {
             [weak self] _ in
             self?.modeFlash = ""
             self?.render()
-        }
-    }
-
-    // rinzed の起動を待つ間、待ち受けを始めたか起動に失敗したかを確かめ、打鍵の無いうちに表示を直す
-    private func watchStartup() {
-        guard let request = session else { return }
-        startupTimer?.invalidate()
-        startupTimer = Timer.scheduledTimer(withTimeInterval: startupPollInterval, repeats: true) {
-            [weak self, weak request] timer in
-            guard let self, let request, self.isCurrent(request) else {
-                timer.invalidate()
-                return
-            }
-            let (status, message) = Service.shared.poll()
-            guard self.isCurrent(request) else { return }
-            if status == RINZE_STATUS_STARTING {
-                return
-            }
-            timer.invalidate()
-            if status == RINZE_STATUS_READY {
-                self.apply(rinze_client_discard_to(request.connection, RINZE_MODE_ASCII), for: request, announce: false)
-            } else {
-                self.notice = message
-                self.render()
-            }
         }
     }
 }

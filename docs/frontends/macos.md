@@ -6,7 +6,7 @@ macOS 環境では InputMethodKit ベースの入力メソッド（`rinze.app`�
 
 ## 構成と責務分担
 
-アプリ（`macos/`）は Swift で実装し、InputMethodKit との連携およびパネル・メニュー表示のみを担当する。`rinzed` との通信、応答の解釈、デーモンの自動起動、左文脈の整形は [fcitx5 アドオン](fcitx5.md)と共通の Rust クレート `rinze-client` に集約し、静的リンクの C ABI 経由で呼び出している。Xcode プロジェクトは持たず、`swiftc` で直接ビルドするシンプルな構成としている。
+アプリ（`macos/`）は Swift で実装し、InputMethodKit との連携およびパネル・メニュー表示のみを担当する。`rinzed` との通信、応答の解釈、左文脈の整形は [fcitx5 アドオン](fcitx5.md)と共通の Rust クレート `rinze-client` に集約し、静的リンクの C ABI 経由で呼び出している。Xcode プロジェクトは持たず、`swiftc` で直接ビルドするシンプルな構成としている。
 
 ## 挙動と設計方針
 
@@ -18,24 +18,24 @@ macOS 環境では InputMethodKit ベースの入力メソッド（`rinze.app`�
 - **フォーカス喪失と確定**: 入力欄からフォーカスが外れたときは未確定文字列を確定せずに破棄し、学習履歴にも残さず ASCII モードへ戻す。入力ソースを切り替えたときやアプリから確定を求められたときは表示どおりに確定する。
 - **左文脈の取得**: 入力欄からカーソル直前のテキストを取得して `rinze-client` 経由で `rinzed` へ送る。取得できないアプリでは空の左文脈として扱う。パスワード欄では macOS 側が入力メソッドを自動的に無効化するため、打鍵は rinze に届かない。
 
-## rinzed の起動と探索順
+## App Sandbox と通信
 
-起動や応答タイムアウト時の振る舞いは `rinze-client` が受け持つため、[fcitx5 と同じ](fcitx5.md#rinzed-の起動と応答待ち)である。ただし macOS の入力メソッドプロセスにはユーザーのシェル設定の PATH が引き継がれないため、自動起動する `rinzed` は以下の優先順で探索する。
+[App Sandbox](https://developer.apple.com/documentation/security/app-sandbox) の対象は打鍵と左文脈を受け取る `rinze.app` である。通常ビルドと Nix の両方で同じ権限を指定する。起動時にも App Sandbox の権限を確認する。
 
-1. `defaults` の `rinzed` キー
-2. `Info.plist` の `RinzedPath`（Nix パッケージやビルドスクリプトが埋め込むパス）
-3. プロセスの PATH 上の `rinzed`
+- [Apple の Mach 登録例外](https://developer.apple.com/library/archive/documentation/Miscellaneous/Reference/EntitlementKeyReference/Chapters/AppSandboxTemporaryExceptionEntitlements.html)と [macSKK の署名設定](https://github.com/mtgto/macSKK/blob/e012ebcdb9e4ab1aa7e2c4bb3e8ec2a5769e3075/macSKK/macSKK.entitlements)を参考に、InputMethodKit の `InputMethodConnectionName` だけを登録対象にする。
+- 追加の通信許可は `~/Library/Caches/rinze/rinze.sock` のメタデータ参照と接続に限定する。一般のネットワーククライアント・サーバー権限や、ホーム、辞書、キャッシュディレクトリの読み書き権限を追加しない。使用する `temporary-exception.sbpl` と `home-literal` は Apple の公開仕様に含まれず、OS によって起動や接続が拒否される可能性がある。
+- [App Groups](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.application-groups) で Unix ソケットを共有する場合はグループコンテナ内に配置する必要がある。ここでは登録済みグループやチーム ID を前提とせず、既存の Neovim と同じ場所を使う。アドホック署名でのグループ利用可否は未検証である。
 
-[rinzed を常駐させて](../install/flake.md#rinzed-を常駐させる)おけば、アプリは既存ソケットへ接続するだけで自前起動は行わない。
+コンテナ内のホームと区別するため、入力メソッドは利用者のアカウント情報からホームを求める。接続前にソケット種別と所有者、接続後に相手の実効 UID を確認する。同一 UID の別プログラムを識別する仕組みはない。
+
+`rinzed` は Sandbox の外で動く。打鍵と左文脈を受け取り、辞書・モデルを読み込み、ユーザー辞書と学習履歴を更新できる。入力メソッドの保護はこのプロセスやほかのクライアントには及ばない。信頼できる実行ファイルを [launchd で常駐させる](../install/macos.md)。未起動時は接続エラーを表示して打鍵を入力先に渡す。入力メソッドは子プロセスを起動せず、次の接続時に再試行する。
 
 ## 設定と診断
 
-設定は `defaults`（ドメイン `io.github.arrow2nd.inputmethod.rinze`）で管理する。`directApps` 以外の変更は `pkill -x rinze` で再起動すると反映される。
+設定はコンテナ内の `UserDefaults.standard` で管理する。`directApps` 以外の変更は `pkill -x rinze` で再起動すると反映される。
 
 | キー | 意味 |
 | --- | --- |
-| `socket` | 接続先ソケットのパス（未指定時は既定ソケット） |
-| `rinzed` | 自動起動する `rinzed` のパス |
 | `directApps` | 直接入力にするアプリのバンドル ID の配列（入力メニューからも更新可能） |
 | `debug` | 打鍵ごとに左文脈の取得状況と内容をパネルに表示する（真偽値） |
 

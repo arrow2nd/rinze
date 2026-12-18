@@ -22,9 +22,9 @@ in
       enable = lib.mkEnableOption "macOS の入力メソッド (rinze.app) を ~/Library/Input Methods に入れる";
       package = lib.mkOption {
         type = lib.types.package;
-        default = self.packages.${system}.rinze-macos.override { rinzed = cfg.package; };
-        defaultText = lib.literalExpression "rinze.packages.\${system}.rinze-macos.override { rinzed = cfg.package; }";
-        description = "入れる rinze.app。サービスが止まっているときは、これが `services.rinzed.package` の rinzed を起動する。";
+        default = self.packages.${system}.rinze-macos;
+        defaultText = lib.literalExpression "rinze.packages.\${system}.rinze-macos";
+        description = "常駐する rinzed に接続する入力メソッド。";
       };
     };
   };
@@ -72,22 +72,11 @@ in
     };
 
     # macOS はシンボリックリンクの入力メソッドを読まないので、複製して置く。
-    # 動いているアプリを上書きすると署名が合わなくなって起動できないので、消してから複製し、署名し直す
+    # 更新時は複製に署名し、検証後に実行中のバンドルと入れ替える。
     home.activation.rinzeMacos = lib.mkIf cfg.macos.enable (
       lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-        rinzeSource="${cfg.macos.package}/Library/Input Methods/rinze.app"
-        rinzeApp="$HOME/Library/Input Methods/rinze.app"
-        rinzeStamp="$HOME/Library/Input Methods/.rinze.app.source"
-        if [ ! -d "$rinzeApp" ] || [ "$(cat "$rinzeStamp" 2>/dev/null)" != "$rinzeSource" ]; then
-          run mkdir -p "$HOME/Library/Input Methods"
-          run rm -rf "$rinzeApp"
-          run cp -R "$rinzeSource" "$rinzeApp"
-          run chmod -R u+w "$rinzeApp"
-          run /usr/bin/codesign --force --sign - "$rinzeApp"
-          run /usr/bin/pkill -x rinze || true
-          run "$rinzeApp/Contents/MacOS/rinze" --register
-          run sh -c 'printf %s "$1" > "$2"' sh "$rinzeSource" "$rinzeStamp"
-        fi
+        run env PATH="${pkgs.trash-cli}/bin:$PATH" sh ${../macos}/install.sh \
+          "${cfg.macos.package}/Library/Input Methods/rinze.app" --store
       ''
     );
   };
