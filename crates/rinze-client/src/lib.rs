@@ -151,7 +151,28 @@ impl Client {
 
     /// 入力途中のものを確定せずに捨て、入力モードを `target` にする。
     pub fn discard_to(&mut self, target: Mode) -> Result<Response, Error> {
-        self.call("discard", &[mode_name(target)])
+        self.trail = PreeditTrail::default();
+        self.last_left_context = None;
+        // フォーカスを失った入力欄の遅延確定を次の入力欄に渡さない。
+        self.late_commit.clear();
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(Connection::has_unanswered)
+        {
+            self.connection = None;
+        }
+        // 初回接続のモード設定では破棄すべき入力がないため、従来どおり次の打鍵で応答を待つ。
+        let connected = self.connection.is_some();
+        match self.call("discard", &[mode_name(target)]) {
+            Err(Error::Delayed(_)) if connected => {
+                self.connection = None;
+                Err(Error::Lost(
+                    "rinzed が応答しないので、入力途中のものを捨てた".into(),
+                ))
+            }
+            result => result,
+        }
     }
 
     /// 入力途中のものを表示どおりに確定する。入力モードは変えない。
@@ -174,7 +195,13 @@ impl Client {
         match &result {
             Ok(response) => self.trail.displayed(&response.preedit),
             Err(Error::Delayed(_)) => {}
-            Err(_) => self.trail.displayed(""),
+            Err(_) => {
+                // 遅延応答を回収した直後の要求も失敗し得る。古い確定を次の接続に渡さない。
+                self.connection = None;
+                self.late_commit.clear();
+                self.trail = PreeditTrail::default();
+                self.last_left_context = None;
+            }
         }
         result
     }

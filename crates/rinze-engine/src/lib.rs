@@ -19,6 +19,7 @@ mod script;
 
 use std::borrow::Cow;
 use std::mem;
+use std::sync::Arc;
 
 use romaji::Romaji;
 
@@ -205,25 +206,25 @@ pub struct PredictionItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Predictions {
-    pub items: Vec<PredictionItem>,
+    pub items: Arc<[PredictionItem]>,
     /// Tab / Shift-Tab で選択中のインデックス。未選択なら None。
     pub selected: Option<usize>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Session {
     input: Input,
     version: u64,
     registration_depth: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Input {
     Kana(KanaInput),
     Latin(Latin),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct KanaInput {
     script: Script,
     phase: Phase,
@@ -268,14 +269,14 @@ enum KanaKey {
     Cancel,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct PredictionState {
     queried: Option<(String, String)>,
-    items: Vec<PredictionItem>,
+    items: Arc<[PredictionItem]>,
     selected: Option<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Phase {
     Direct {
         roman: Romaji,
@@ -316,7 +317,7 @@ impl Default for Phase {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Conversion {
     midashi: Midashi,
     left_context: String,
@@ -325,10 +326,10 @@ struct Conversion {
     cursor: Cursor,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Candidates(Vec<String>);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Registration {
     origin: Origin,
     left_context: String,
@@ -336,7 +337,7 @@ struct Registration {
     inner: Session,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Origin {
     Candidates(Box<Conversion>),
     NoCandidates(Midashi),
@@ -386,7 +387,83 @@ impl Input {
     }
 }
 
+/// 翻訳できる入力範囲。候補一覧や辞書登録などでは範囲を決めない。
+pub enum TranslationSource {
+    Idle,
+    Japanese(String),
+    Abbrev(String),
+}
+
 impl Session {
+    /// 下書き側で編集キーを扱える状態かを、翻訳対象を複製せずに調べる。
+    pub fn translation_idle(&self) -> bool {
+        match &self.input {
+            Input::Latin(_) => true,
+            Input::Kana(kana) => matches!(&kana.phase, Phase::Direct { roman } if roman.is_empty()),
+        }
+    }
+
+    /// 直接入力中の未確定ローマ字が確定時に占めるバイト数。見出しは表示の「▽」が展開分を含む。
+    pub fn direct_flush_len(&self) -> usize {
+        match &self.input {
+            Input::Kana(KanaInput {
+                phase: Phase::Direct { roman },
+                script,
+            }) if !roman.is_empty() => script.render(roman.peek_flush()).len(),
+            _ => 0,
+        }
+    }
+
+    /// 翻訳中は候補や注釈を表示しない。元のセッションには選択状態を残す。
+    pub fn translation_view(&mut self, preview: bool) -> Response {
+        self.version += 1;
+        Response {
+            handled: true,
+            version: self.version,
+            mode: self.mode(),
+            preedit: if preview {
+                String::new()
+            } else {
+                self.preedit()
+            },
+            ..Response::default()
+        }
+    }
+
+    pub fn translation_source(&self) -> Option<TranslationSource> {
+        let Input::Kana(kana) = &self.input else {
+            return Some(TranslationSource::Idle);
+        };
+        match &kana.phase {
+            Phase::Direct { roman } if roman.is_empty() => Some(TranslationSource::Idle),
+            Phase::Midashi { roman, pred, .. }
+                if pred.selected.is_some()
+                    || roman.is_empty()
+                    || !roman.peek_flush().is_empty() =>
+            {
+                pred.selected
+                    .and_then(|i| pred.items.get(i))
+                    .map(|item| item.word.clone())
+                    .or_else(|| kana.reading())
+                    .map(TranslationSource::Japanese)
+            }
+            Phase::Abbrev { text } => Some(TranslationSource::Abbrev(text.clone())),
+            Phase::Henkan {
+                conv,
+                trailing_roman,
+            } if conv.inline_word().is_some() && trailing_roman.is_empty() => {
+                Some(TranslationSource::Japanese(conv.displayed(kana.script)))
+            }
+            _ => None,
+        }
+    }
+
+    /// 表示を更新し、更新前の補完候補を無効にする。
+    pub fn refresh(&mut self, converter: &dyn Converter) -> Response {
+        self.version += 1;
+        self.response(true, String::new(), Some(converter))
+    }
+
     fn with_registration_depth(registration_depth: usize) -> Self {
         Self {
             registration_depth,
@@ -698,7 +775,7 @@ impl KanaInput {
         let tail = roman.peek_flush();
         if kana.is_empty() && tail.is_empty() {
             pred.queried = None;
-            pred.items.clear();
+            pred.items = Arc::default();
             pred.selected = None;
             return;
         }

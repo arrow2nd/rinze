@@ -1,5 +1,7 @@
 // testfrontend で打鍵を送り、利用者に見える振る舞い (確定、未確定文字列、パネル、モードの表示) を確かめる。
 // 場面ごとに別のプロセスで走らせる。rinzed の用意は test/run.sh がする。
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -87,9 +89,9 @@ public:
 
     InputContext *ic() { return ic_; }
 
-    bool press(const Key &key) {
+    bool press(const Key &key, bool release = false) {
         auto started = Clock::now();
-        bool accepted = frontend_->call<ITestFrontend::sendKeyEvent>(uuid_, key, false);
+        bool accepted = frontend_->call<ITestFrontend::sendKeyEvent>(uuid_, key, release);
         lastMillis = millisSince(started);
         return accepted;
     }
@@ -207,6 +209,65 @@ std::string readFile(const std::string &path) {
     return text.str();
 }
 
+// テスト専用のループバック接続で訳を返し、実際のタイマーでプレビューまで進める。
+void translation(Instance *instance, Waiter &waiter) {
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(address);
+    FCITX_ASSERT(bind(server, reinterpret_cast<sockaddr *>(&address), size) == 0);
+    FCITX_ASSERT(getsockname(server, reinterpret_cast<sockaddr *>(&address), &size) == 0);
+    FCITX_ASSERT(listen(server, 1) == 0);
+    std::ofstream(env("RINZE_TEST_CONFIG")) << "[translation]\nport = " << ntohs(address.sin_port);
+
+    useRinze(instance);
+    auto *t = new Typist(instance);
+    t->enableRinze();
+    FCITX_ASSERT(t->press("Control+j"));
+    t->type("/hello");
+    t->setSurrounding("PRIVATE-SURROUNDING", 19);
+    FCITX_ASSERT(t->press("Control+t"));
+    FCITX_ASSERT(t->press("Return"));
+    FCITX_ASSERT(t->auxDown().empty()) << t->auxDown();
+    pollfd listening{server, POLLIN, 0};
+    FCITX_ASSERT(poll(&listening, 1, 2000) == 1);
+    int peer = accept(server, nullptr, nullptr);
+    close(server);
+    std::string request;
+    while (!contains(request, "\r\n\r\n") || request.back() != '}') {
+        pollfd incoming{peer, POLLIN, 0};
+        FCITX_ASSERT(poll(&incoming, 1, 2000) == 1);
+        char buf[1024];
+        auto count = read(peer, buf, sizeof(buf));
+        FCITX_ASSERT(count > 0);
+        request.append(buf, count);
+    }
+    FCITX_ASSERT(!contains(request, "PRIVATE-SURROUNDING"));
+    std::string response = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+                           R"({"choices":[{"finish_reason":"stop","message":{"content":"こんにちは"}}]})";
+    FCITX_ASSERT(write(peer, response.data(), response.size()) == ssize_t(response.size()));
+    close(peer);
+    waiter.until(
+        instance, 2000, [t] { return t->preedit() == "▼こんにちは"; },
+        [=](bool ready, double) {
+            FCITX_ASSERT(ready) << t->preedit();
+            if (std::getenv("RINZE_TEST_CANCEL")) {
+                FCITX_ASSERT(t->press("Control+g"));
+                FCITX_ASSERT(t->auxDown().empty()) << t->auxDown();
+            }
+            t->ic()->setCapabilityFlags(
+                CapabilityFlags{CapabilityFlag::Preedit, CapabilityFlag::Password});
+            FCITX_ASSERT(!t->press("Return"));
+            FCITX_ASSERT(t->preedit().empty());
+            t->ic()->setCapabilityFlags(CapabilityFlags{CapabilityFlag::Preedit});
+            FCITX_ASSERT(!t->press("Return"));
+            t->destroy();
+            delete t;
+            instance->exit();
+        });
+}
+
 void typing(Instance *instance) {
     useRinze(instance);
     Typist t(instance);
@@ -230,6 +291,43 @@ void typing(Instance *instance) {
     t.expectCommit("明日");
     FCITX_ASSERT(t.press("Return"));
     FCITX_ASSERT(t.preedit().empty()) << t.preedit();
+
+    t.type("Asi");
+    t.press("Shift_L");
+    t.press(Key("Shift_L"), true);
+    FCITX_ASSERT(t.preedit() == "▼明日") << t.preedit();
+    t.press("Control+g");
+    FCITX_ASSERT(t.press("Control+k"));
+    FCITX_ASSERT(t.preedit() == "▼明日");
+    t.press("Control+g");
+    FCITX_ASSERT(t.press("Control+j"));
+    FCITX_ASSERT(t.preedit() == "▼明日");
+    t.press("Control+g");
+    t.press("Control+g");
+
+    FCITX_ASSERT(t.press("Control+t"));
+    t.type("Asi");
+    FCITX_ASSERT(t.press("Tab"));
+    FCITX_ASSERT(t.preedit() == "[JA → EN] ▼明日") << t.preedit();
+    FCITX_ASSERT(t.press("Return"));
+    FCITX_ASSERT(t.press("Tab"));
+    FCITX_ASSERT(t.preedit() == "[JA → KO] 明日") << t.preedit();
+    t.press("Shift_L");
+    FCITX_ASSERT(t.press(Key(FcitxKey_ISO_Left_Tab)));
+    t.press(Key("Shift_L"), true);
+    FCITX_ASSERT(t.preedit() == "[JA → EN] 明日") << t.preedit();
+    FCITX_ASSERT(t.press("Control+g"));
+    FCITX_ASSERT(t.preedit().empty());
+
+    FCITX_ASSERT(t.press("Control+t"));
+    t.type("Asi");
+    t.ic()->focusOut();
+    t.ic()->focusIn();
+    FCITX_ASSERT(t.preedit().empty());
+    FCITX_ASSERT(t.press("Control+j"));
+    FCITX_ASSERT(t.press("Control+t"));
+    FCITX_ASSERT(t.preedit() == "[JA → EN] ") << t.preedit();
+    FCITX_ASSERT(t.press("Control+g"));
 
     // 次の文字で確定し、その文字はかなとして打つ
     t.type("Asita");
@@ -292,6 +390,24 @@ void typing(Instance *instance) {
     FCITX_ASSERT(t.preedit().empty()) << t.preedit();
     t.ic()->setCapabilityFlags(
         CapabilityFlags{CapabilityFlag::Preedit, CapabilityFlag::SurroundingText});
+
+    // 同じ入力欄で機密入力に切り替わったら下書きを破棄し、解除後にも戻さない。
+    for (auto flag : {CapabilityFlag::Sensitive, CapabilityFlag::Password}) {
+        FCITX_ASSERT(t.press("Control+t"));
+        t.type("Asi");
+        FCITX_ASSERT(t.preedit() == "[JA → EN] ▽あし") << t.preedit();
+        t.ic()->setCapabilityFlags(CapabilityFlags{CapabilityFlag::Preedit, flag});
+        FCITX_ASSERT(t.preedit().empty()) << t.preedit();
+        FCITX_ASSERT(!t.press("Return"));
+        t.ic()->setCapabilityFlags(
+            CapabilityFlags{CapabilityFlag::Preedit, CapabilityFlag::SurroundingText});
+        if (flag == CapabilityFlag::Password) {
+            FCITX_ASSERT(t.press("Control+j"));
+        }
+        FCITX_ASSERT(t.press("Control+t"));
+        FCITX_ASSERT(t.preedit() == "[JA → EN] ") << t.preedit();
+        FCITX_ASSERT(t.press("Control+g"));
+    }
 
     // 候補一覧: 5 候補目から一覧になり、選択キーとクリックで選べる
     auto openList = [&] {
@@ -426,9 +542,9 @@ void typing(Instance *instance) {
         FCITX_ASSERT(t.press(ctrlG));
         FCITX_ASSERT(t.preedit().empty()) << ctrlG << ": " << t.preedit();
     }
-    for (auto [ctrl, committed] : {std::pair{"Control+j", "あした"}, std::pair{"Control+J", "あした"},
-                                   std::pair{"Control+q", "ｱｼﾀ"}, std::pair{"Control+Q", "ｱｼﾀ"}}) {
-        t.type("Asita");
+    for (auto [ctrl, committed] : {std::pair{"Control+j", "ぬぬ"}, std::pair{"Control+J", "ぬぬ"},
+                                   std::pair{"Control+q", "ﾇﾇ"}, std::pair{"Control+Q", "ﾇﾇ"}}) {
+        t.type("Nunu");
         t.expectCommit(committed);
         FCITX_ASSERT(t.press(ctrl)) << ctrl;
     }
@@ -602,6 +718,21 @@ void typing(Instance *instance) {
     FCITX_ASSERT(t.preedit().empty() && t.auxUp().rfind("rinze:", 0) != 0)
         << t.preedit() << " " << t.auxUp();
 
+    // 下書き確定の応答が遅れても、機密入力へ切り替わった後の打鍵では回収しない。
+    FCITX_ASSERT(t.press("Control+t"));
+    t.type("a");
+    FCITX_ASSERT(kill(pid, SIGSTOP) == 0);
+    auto resumeDraft = resumeAfter(12'000);
+    FCITX_ASSERT(t.press("Return"));
+    FCITX_ASSERT(t.lastMillis > 9900);
+    t.ic()->setCapabilityFlags(CapabilityFlags{CapabilityFlag::Preedit, CapabilityFlag::Sensitive});
+    FCITX_ASSERT(!t.press("a"));
+    FCITX_ASSERT(t.preedit().empty());
+    resumeDraft.join();
+    t.ic()->setCapabilityFlags(CapabilityFlags{CapabilityFlag::Preedit});
+    t.expectCommit("い");
+    t.type("i");
+
     keys.report();
     spaces.report();
     t.destroy();
@@ -710,7 +841,7 @@ void unresponsive(Instance *instance) {
 } // namespace
 
 int main(int argc, char *argv[]) {
-    FCITX_ASSERT(argc == 2) << "使い方: testrinze typing|autostart|missing|failing|unresponsive";
+    FCITX_ASSERT(argc == 2) << "使い方: testrinze typing|translation|autostart|missing|failing|unresponsive";
     std::string scenario = argv[1];
     setupTestingEnvironment(TESTING_BINARY_DIR, {"addon-lib"}, {"data"});
     char arg0[] = "testrinze";
@@ -724,6 +855,8 @@ int main(int argc, char *argv[]) {
     instance.eventDispatcher().schedule([&] {
         if (scenario == "typing") {
             typing(&instance);
+        } else if (scenario == "translation") {
+            translation(&instance, waiter);
         } else if (scenario == "autostart") {
             autostart(&instance, waiter);
         } else if (scenario == "missing") {

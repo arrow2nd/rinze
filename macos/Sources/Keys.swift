@@ -22,6 +22,8 @@ func keyName(
         switch charactersIgnoringModifiers?.lowercased() {
         case "g": return "ctrl-g"
         case "j": return "ctrl-j"
+        case "t": return "ctrl-t"
+        case "k": return "ctrl-k"
         case "q": return "ctrl-q"
         default: return nil
         }
@@ -55,4 +57,16 @@ func keyName(_ event: NSEvent) -> String? {
 func leftRange(end: Int, window: Int) -> NSRange {
     let start = max(0, end - window)
     return NSRange(location: start, length: end - start)
+}
+
+/// 予測の選択には、ほかのキーを挟まず同じ Shift を離したときだけ使う。
+func shiftTap(held: UInt16?, keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> (
+    held: UInt16?, select: Bool
+) {
+    guard [56, 60].contains(keyCode) else { return (nil, false) }
+    let flags = modifiers.intersection([.shift, .control, .command, .option, .function])
+    if held == nil && flags == .shift {
+        return (keyCode, false)
+    }
+    return (nil, held == keyCode && flags.isEmpty)
 }

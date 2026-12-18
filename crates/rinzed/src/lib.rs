@@ -1,13 +1,14 @@
-//! 常駐プロセス。システム辞書 (複数を合わせたもの) と zenz を 1 つずつ持ち、接続ごとに [`Session`] を作って msgpack-rpc で応答する。
+//! 常駐プロセス。システム辞書 (複数を合わせたもの) と zenz を 1 つずつ持ち、接続ごとに [`rinze_engine::Session`] を作って msgpack-rpc で応答する。
 //!
 //! メソッド:
 //! - `key(key: string, left_context: string) -> response`
-//!   `key` は 1 文字か `space` `enter` `backspace` `ctrl-g` `ctrl-j` `ctrl-q`。
+//!   `key` は 1 文字か `space` `enter` `backspace` `ctrl-g` `ctrl-j` `ctrl-q` `ctrl-t` `translation-poll`。
 //! - `flush([mode: string]) -> response` 入力途中のものを表示どおりに確定する。`mode` を渡せばそのモードへ切り替え、省けばモードを変えない。
 //! - `discard([mode: string]) -> response` 入力途中のものを確定せずに捨てる。学習にも記録しない。`mode` を渡せばそのモードへ切り替え、省けばモードを変えない。
 //! - `reset() -> response` `flush` したうえで、モードをひらがなに戻す。
 //! - `choose(version: int, word: string, left_context: string) -> response` 見出しの入力中に、その読みの候補 `word` で確定する。
 //!   `version` が最後の応答の版と違うか、`word` が候補に無ければ何もせず `handled` を false で返す。
+//! - `translate-choice(version: int, word: string, left_context: string) -> response` 未確定の候補を検証して翻訳する。
 //! - `lookup(reading: string, left_context: string) -> [string]` 送りがなの無い読みの候補を Space で変換したときと同じ順で返す。
 //!   接続の入力状態に触れない。
 //!
@@ -20,6 +21,8 @@
 mod file;
 pub mod history;
 pub mod learning;
+mod plamo;
+mod translation;
 pub mod user_dict;
 mod worker;
 
@@ -32,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use history::History;
 use rinze_dict::{Dictionary, DictionaryBuilder};
-use rinze_engine::{Converter, Key, Midashi, Mode, Pick, Query, Response, Session};
+use rinze_engine::{Converter, Key, Midashi, Mode, Pick, Query, Response};
 use rinze_socket::msgpack as mp;
 use rinze_zenz::Zenz;
 use rmpv::Value;
@@ -292,6 +295,10 @@ impl Backend {
     /// 候補が 2 件以上あれば zenz の点数に学習の加点を足して並べ替える。
     /// abbrev の候補と、zenz が点数をつけられなかった (遅れたか動かない) 候補は、辞書の順に学習の加点だけで並べ替える。
     pub fn candidates(&self, query: &Query) -> Vec<String> {
+        self.candidates_for(query, false)
+    }
+
+    fn candidates_for(&self, query: &Query, private: bool) -> Vec<String> {
         let words = lookup(&self.dict, &self.user(), query.midashi);
         if words.len() < 2 {
             return words;
@@ -311,17 +318,21 @@ impl Backend {
             Midashi::Abbrev(_) => None,
             Midashi::Kana { .. } => {
                 let started = Instant::now();
-                match self.score(query.left_context, query.midashi, &words) {
+                match self.score_for(query.left_context, query.midashi, &words, private) {
                     Ok(scores) => {
-                        verbose_log!(
-                            "rinzed: {key} {} 件 {:.1}ms",
-                            words.len(),
-                            started.elapsed().as_secs_f64() * 1e3
-                        );
+                        if !private {
+                            verbose_log!(
+                                "rinzed: {key} {} 件 {:.1}ms",
+                                words.len(),
+                                started.elapsed().as_secs_f64() * 1e3
+                            );
+                        }
                         Some(scores)
                     }
                     Err(e) => {
-                        verbose_log!("rinzed: {key} は辞書と学習の履歴の順で返す: {e}");
+                        if !private {
+                            verbose_log!("rinzed: {key} は辞書と学習の履歴の順で返す: {e}");
+                        }
                         None
                     }
                 }
@@ -338,6 +349,16 @@ impl Backend {
         midashi: &Midashi,
         words: &[String],
     ) -> rinze_zenz::Result<Vec<f64>> {
+        self.score_for(left_context, midashi, words, false)
+    }
+
+    fn score_for(
+        &self,
+        left_context: &str,
+        midashi: &Midashi,
+        words: &[String],
+        private: bool,
+    ) -> rinze_zenz::Result<Vec<f64>> {
         let Midashi::Kana { reading, okuri } = midashi else {
             return Err("abbrev の見出しは読みが無いので点数をつけない".into());
         };
@@ -346,6 +367,11 @@ impl Backend {
         let reading = format!("{reading}{okuri}");
         let left_context = left_context.to_string();
         self.with_scorer(move |scorer| {
+            if private {
+                return scorer
+                    .zenz
+                    .private(|z| z.score(&left_context, &reading, &surfaces));
+            }
             if let Some(scored) = scorer.last.as_ref().filter(|s| {
                 s.left_context == left_context && s.reading == reading && s.surfaces == surfaces
             }) {
@@ -365,6 +391,10 @@ impl Backend {
     /// zenz が生成した表記のうち、読みと送りがなに対応するものを良い順に返す。読みと同じひらがなの表記は除く。
     /// zenz は読みをかなで受け取るので、abbrev では生成しない。
     pub fn generate(&self, query: &Query) -> Vec<String> {
+        self.generate_for(query, false)
+    }
+
+    fn generate_for(&self, query: &Query, private: bool) -> Vec<String> {
         let Midashi::Kana {
             reading: stem_reading,
             okuri,
@@ -376,12 +406,19 @@ impl Backend {
         let reading = format!("{stem_reading}{okuri}");
         let started = Instant::now();
         let (left_context, asked) = (query.left_context.to_string(), reading.clone());
-        let generated = match self
-            .with_scorer(move |scorer| scorer.zenz.generate(&left_context, &asked, GENERATE_WIDTH))
-        {
+        let generated = match self.with_scorer(move |scorer| {
+            let generate = |z: &mut Zenz<'_>| z.generate(&left_context, &asked, GENERATE_WIDTH);
+            if private {
+                scorer.zenz.private(generate)
+            } else {
+                generate(&mut scorer.zenz)
+            }
+        }) {
             Ok(g) => g,
             Err(e) => {
-                verbose_log!("rinzed: {reading} の生成に失敗した: {e}");
+                if !private {
+                    verbose_log!("rinzed: {reading} の生成に失敗した: {e}");
+                }
                 return Vec::new();
             }
         };
@@ -408,12 +445,14 @@ impl Backend {
             }
             words.push(stem.to_string());
         }
-        verbose_log!(
-            "rinzed: {reading} を生成 {:.1}ms {:?} から {:?}",
-            started.elapsed().as_secs_f64() * 1e3,
-            generated.iter().map(|g| &g.text).collect::<Vec<_>>(),
-            words
-        );
+        if !private {
+            verbose_log!(
+                "rinzed: {reading} を生成 {:.1}ms {:?} から {:?}",
+                started.elapsed().as_secs_f64() * 1e3,
+                generated.iter().map(|g| &g.text).collect::<Vec<_>>(),
+                words
+            );
+        }
         words
     }
 
@@ -520,35 +559,44 @@ fn now_millis() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-struct SharedConverter<'a>(&'a Backend);
+struct SharedConverter<'a> {
+    backend: &'a Backend,
+    read_only: bool,
+}
 
 impl Converter for SharedConverter<'_> {
     fn candidates(&mut self, query: &Query) -> Vec<String> {
-        self.0.candidates(query)
+        self.backend.candidates_for(query, self.read_only)
     }
 
     fn generate(&mut self, query: &Query) -> Vec<String> {
-        self.0.generate(query)
+        self.backend.generate_for(query, self.read_only)
     }
 
     fn register(&mut self, midashi: &Midashi, word: &str) {
-        self.0.register(midashi, word)
+        if !self.read_only {
+            self.backend.register(midashi, word)
+        }
     }
 
     fn purge(&mut self, midashi: &Midashi, word: &str) {
-        self.0.purge(midashi, word)
+        if !self.read_only {
+            self.backend.purge(midashi, word)
+        }
     }
 
     fn committed(&mut self, query: &Query, word: &str, pick: Pick) {
-        self.0.committed(query, word, pick)
+        if !self.read_only {
+            self.backend.committed(query, word, pick)
+        }
     }
 
     fn annotation(&self, midashi: &Midashi, word: &str) -> Option<String> {
-        self.0.annotation(midashi, word)
+        self.backend.annotation(midashi, word)
     }
 
     fn predict(&mut self, left_context: &str, reading: &str) -> Vec<(String, String)> {
-        self.0.predict(left_context, reading)
+        self.backend.predict(left_context, reading)
     }
 }
 
@@ -556,7 +604,7 @@ impl Converter for SharedConverter<'_> {
 pub fn serve(stream: UnixStream, backend: &Backend) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = BufWriter::new(stream);
-    let mut session = Session::default();
+    let mut session = translation::Input::default();
     let mut frame = Vec::new();
     while rinze_socket::frame::read_frame(
         &mut reader,
@@ -583,25 +631,40 @@ pub fn serve(stream: UnixStream, backend: &Backend) -> io::Result<()> {
 
 #[allow(clippy::large_enum_variant)]
 enum DispatchResult {
-    Response(Response),
-    Lookup { words: Vec<String>, key: String },
+    Response {
+        response: Response,
+        translating: bool,
+        previewing: bool,
+        drafting: bool,
+    },
+    Lookup {
+        words: Vec<String>,
+        key: String,
+    },
 }
 
 fn dispatch(
-    session: &mut Session,
+    input: &mut translation::Input,
     backend: &Backend,
     method: &str,
     params: &Value,
 ) -> Result<DispatchResult, String> {
     let params = params.as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let converter = &mut SharedConverter(backend);
+    let converter = &mut SharedConverter {
+        backend,
+        read_only: input.drafting() || method == "translate-choice",
+    };
+    let session = &mut input.session;
     let response = match method {
         "key" => {
             let [key, left] = params else {
                 return Err("key は (key, left_context) を受け取る".into());
             };
-            let key = parse_key(key.as_str().unwrap_or(""))?;
-            session.handle(key, left.as_str().unwrap_or(""), converter)
+            input.key(
+                key.as_str().unwrap_or(""),
+                left.as_str().unwrap_or(""),
+                converter,
+            )?
         }
         "flush" => match params {
             [] => session.flush(converter),
@@ -614,13 +677,20 @@ fn dispatch(
             _ => return Err("discard は引数なし、または (mode) を受け取る".into()),
         },
         "reset" => session.reset(converter),
-        "choose" => {
+        "choose" | "translate-choice" => {
             let [version, word, left] = params else {
                 return Err("choose は (version, word, left_context) を受け取る".into());
             };
             let version = version.as_u64().ok_or("version が数でない")?;
             let word = word.as_str().unwrap_or("");
-            session.choose(version, word, left.as_str().unwrap_or(""), converter)
+            let left = left.as_str().unwrap_or("");
+            if method == "translate-choice" {
+                input.translate_choice(version, word, left, converter)
+            } else {
+                let before = converter.read_only.then(|| session.clone());
+                let r = session.choose(version, word, left, converter);
+                input.capture(r, before, converter)
+            }
         }
         "lookup" => {
             let [reading, left] = params else {
@@ -634,13 +704,22 @@ fn dispatch(
                 left_context: left.as_str().unwrap_or(""),
                 midashi: &midashi,
             };
-            let words = backend.candidates(&query);
+            let words = converter.candidates(&query);
             let key = midashi.key();
             return Ok(DispatchResult::Lookup { words, key });
         }
         _ => return Err(format!("未知のメソッド: {method}")),
     };
-    Ok(DispatchResult::Response(response))
+    let response = match method {
+        "key" | "choose" | "translate-choice" => response,
+        _ => input.finish(response, method == "discard"),
+    };
+    Ok(DispatchResult::Response {
+        response,
+        translating: input.waiting(),
+        previewing: input.previewing(),
+        drafting: input.drafting(),
+    })
 }
 
 fn write_rpc_reply(
@@ -657,9 +736,14 @@ fn write_rpc_reply(
         rmpv::encode::write_value(w, msgid).map_err(io::Error::other)?;
     }
     match result {
-        Ok(DispatchResult::Response(r)) => {
+        Ok(DispatchResult::Response {
+            response: r,
+            translating: waiting,
+            previewing,
+            drafting,
+        }) => {
             mp::write_nil(w)?;
-            write_response(w, &r)
+            write_response(w, &r, waiting, previewing, drafting)
         }
         Ok(DispatchResult::Lookup { words, key }) => {
             mp::write_nil(w)?;
@@ -682,8 +766,20 @@ fn write_rpc_reply(
     }
 }
 
-fn write_response(w: &mut impl Write, r: &Response) -> io::Result<()> {
-    mp::write_map_len(w, 11)?;
+fn write_response(
+    w: &mut impl Write,
+    r: &Response,
+    waiting: bool,
+    previewing: bool,
+    drafting: bool,
+) -> io::Result<()> {
+    mp::write_map_len(w, 14)?;
+    mp::write_str(w, "translation_preview")?;
+    mp::write_bool(w, previewing)?;
+    mp::write_str(w, "translating")?;
+    mp::write_bool(w, waiting)?;
+    mp::write_str(w, "drafting")?;
+    mp::write_bool(w, drafting)?;
 
     mp::write_str(w, "handled")?;
     mp::write_bool(w, r.handled)?;
@@ -752,7 +848,7 @@ fn write_predictions(
     mp::write_map_len(w, 2)?;
     mp::write_str(w, "items")?;
     mp::write_array_len(w, preds.items.len())?;
-    for item in &preds.items {
+    for item in preds.items.iter() {
         mp::write_array_len(w, 3)?;
         mp::write_str(w, &item.word)?;
         mp::write_str(w, &item.reading)?;
@@ -828,6 +924,59 @@ mod tests {
                 consonant,
                 kana: kana.into(),
             }),
+        }
+    }
+
+    #[test]
+    fn 下書きの読みを診断と共有キャッシュに残さない() {
+        // 詳細ログの設定と標準エラー出力を他のテストから隔離する。
+        if std::env::var_os("RINZE_TEST_PRIVATE_LOG").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::下書きの読みを診断と共有キャッシュに残さない",
+                    "--nocapture",
+                ])
+                .env("RINZE_TEST_PRIVATE_LOG", "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{log}");
+            assert!(log.contains("rinzed: あした"), "{log}");
+            assert!(!log.contains("ひみつ"), "{log}");
+            return;
+        }
+        let zenz = std::env::var("RINZE_MODEL").ok().map(|path| {
+            let model = Box::leak(Box::new(rinze_zenz::Model::load(path.as_ref()).unwrap()));
+            Zenz::new(model, 8).unwrap()
+        });
+        let backend = Backend::new(
+            Dictionary::parse("あした /明日/朝/\nひみつ /秘密/秘蜜/\n"),
+            UserDictionary::in_memory(),
+            zenz,
+            Learning::Off,
+        );
+        set_verbose(true);
+        let mut c = SharedConverter {
+            backend: &backend,
+            read_only: false,
+        };
+        c.candidates(&Query {
+            midashi: &kana("あした", None),
+            left_context: "",
+        });
+        c.read_only = true;
+        let private = Query {
+            midashi: &kana("ひみつ", None),
+            left_context: "下書き",
+        };
+        c.candidates(&private);
+        c.generate(&private);
+        if backend.scorer.is_some() {
+            let reading = backend
+                .with_scorer(|s| Ok(s.last.as_ref().map(|x| x.reading.clone())))
+                .unwrap();
+            assert_eq!(reading.as_deref(), Some("あした"));
         }
     }
 

@@ -114,6 +114,12 @@ std::string rinzeKey(const Key &key) {
         case FcitxKey_j:
         case FcitxKey_J:
             return "ctrl-j";
+        case FcitxKey_t:
+        case FcitxKey_T:
+            return "ctrl-t";
+        case FcitxKey_k:
+        case FcitxKey_K:
+            return "ctrl-k";
         case FcitxKey_q:
         case FcitxKey_Q:
             return "ctrl-q";
@@ -170,6 +176,7 @@ public:
     void flush();
     void discard();
     void focusOut();
+    void forgetSensitive();
     void switchMode(RinzeMode mode);
     void connect();
     void startupFinished(RinzeStatus status, const char *message);
@@ -178,6 +185,26 @@ public:
     std::optional<RinzeMode> mode() const { return mode_; }
     bool passthrough() const { return passthrough_; }
     bool idle() const { return idle_; }
+    bool predicting() const {
+        return shown_ && rinze_response_prediction_count(shown_.get()) > 0;
+    }
+
+    bool shiftTap(const Key &key, bool release) {
+        auto held = shift_;
+        shift_ = FcitxKey_None;
+        auto sym = key.sym();
+        if (!predicting() || (sym != FcitxKey_Shift_L && sym != FcitxKey_Shift_R)) {
+            return false;
+        }
+        if (release) {
+            return held == sym;
+        }
+        if (held == FcitxKey_None && !(key.states() & KeyState::SimpleMask)) {
+            shift_ = sym;
+        }
+        return false;
+    }
+
     bool showsCandidates() const { return showsCandidates_; }
 
 private:
@@ -189,8 +216,10 @@ private:
     InputContext &ic_;
     ClientPtr client_;
     ResponsePtr shown_;
+    std::unique_ptr<fcitx::EventSourceTime> translationTimer_;
     std::optional<RinzeMode> mode_;
     bool passthrough_ = false;
+    fcitx::KeySym shift_ = FcitxKey_None;
     bool idle_ = true;
     bool showsCandidates_ = false;
     bool hasPreedit_ = false;
@@ -390,6 +419,42 @@ public:
                     state(ic)->restoreNotice();
                 }
             });
+        // フォーカスを保ったまま機密欄に切り替わる場合は、次の打鍵を待たずに破棄する。
+        capabilityWatcher_ = instance_->watchEvent(
+            fcitx::EventType::InputContextCapabilityAboutToChange, fcitx::EventWatcherPhase::PreInputMethod,
+            [this](fcitx::Event &event) {
+                auto &change = static_cast<fcitx::CapabilityAboutToChangeEvent &>(event);
+                auto *ic = change.inputContext();
+                const auto caps = change.newFlags();
+                if ((caps.test(CapabilityFlag::Password) || caps.test(CapabilityFlag::Sensitive)) &&
+                    instance_->inputMethodEngine(ic) == this) {
+                    state(ic)->forgetSensitive();
+                }
+            });
+        // fcitx5 の既定の入力メソッド切替が Shift を処理する前に単押しを判定する。
+        shiftWatcher_ = instance_->watchEvent(
+            fcitx::EventType::InputContextKeyEvent, fcitx::EventWatcherPhase::PreInputMethod,
+            [this](fcitx::Event &event) {
+                auto &key = static_cast<fcitx::KeyEvent &>(event);
+                auto *ic = key.inputContext();
+                if (instance_->inputMethodEngine(ic) != this) {
+                    return;
+                }
+                auto *s = state(ic);
+                bool tap = s->shiftTap(key.key(), key.isRelease());
+                const auto caps = ic->capabilityFlags();
+                if (!s->predicting() || caps.test(CapabilityFlag::Password) ||
+                    caps.test(CapabilityFlag::Sensitive) || direct(*ic)) {
+                    return;
+                }
+                auto sym = key.key().sym();
+                if (sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R) {
+                    key.filter();
+                    if (tap) {
+                        s->press("tab");
+                    }
+                }
+            });
     }
 
     RinzeState *state(InputContext *ic) { return ic->propertyFor(&factory_); }
@@ -446,7 +511,13 @@ public:
                     fcitx::InputContextEvent &event) override {
         auto *s = state(event.inputContext());
         if (event.type() == fcitx::EventType::InputContextSwitchInputMethod) {
-            s->flush();
+            // パスワード欄への切替では、打鍵が届く前に入力メソッド自体が無効になる。
+            const auto &change = static_cast<fcitx::InputContextSwitchInputMethodEvent &>(event);
+            if (change.reason() == fcitx::InputMethodSwitchedReason::CapabilityChanged) {
+                s->forgetSensitive();
+            } else {
+                s->flush();
+            }
         } else {
             s->focusOut();
         }
@@ -460,17 +531,25 @@ public:
     void keyEvent(const fcitx::InputMethodEntry &,
                   fcitx::KeyEvent &event) override {
         const auto &key = event.key();
-        if (event.isRelease() || key.isModifier()) {
-            return;
-        }
-        // 打鍵を rinzed に送ると読みと語が学習の履歴に残るので、残してはいけない入力欄では送らない
-        const auto caps = event.inputContext()->capabilityFlags();
-        if (caps.test(CapabilityFlag::Password) || caps.test(CapabilityFlag::Sensitive) ||
-            direct(*event.inputContext())) {
-            return;
-        }
         auto *s = state(event.inputContext());
+        const auto caps = event.inputContext()->capabilityFlags();
+        if (caps.test(CapabilityFlag::Password) || caps.test(CapabilityFlag::Sensitive)) {
+            s->forgetSensitive();
+            return;
+        }
+        if (event.isRelease() || key.isModifier() || direct(*event.inputContext())) {
+            return;
+        }
         auto name = rinzeKey(key);
+        // ISO_Left_Tab は正規化で Shift の情報が落ちる場合がある。
+        if (name == "tab" && event.rawKey().sym() == FcitxKey_ISO_Left_Tab) {
+            name = "shift-tab";
+        }
+        if (s->predicting() && name == "ctrl-j") {
+            name = "tab";
+        } else if (name == "ctrl-k") {
+            name = s->predicting() ? "shift-tab" : "";
+        }
         if (s->passthrough() && name != "ctrl-j") {
             return;
         }
@@ -517,6 +596,8 @@ public:
     }
 
     // rinzed の起動を待つ間、待ち受けを始めたか起動に失敗したかを確かめ、打鍵の無いうちに表示を直す
+    fcitx::EventLoop &eventLoop() { return instance_->eventLoop(); }
+
     void watchStartup(InputContext &ic) {
         waiting_ = ic.watch();
         if (startupTimer_) {
@@ -659,6 +740,8 @@ private:
     std::unique_ptr<fcitx::EventSourceTime> startupTimer_;
     fcitx::TrackableObjectReference<InputContext> waiting_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> panelWatcher_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> capabilityWatcher_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> shiftWatcher_;
 };
 
 std::string RinzeModeAction::shortText(InputContext *ic) const {
@@ -686,6 +769,32 @@ RinzeState::RinzeState(RinzeEngine &engine, InputContext &ic)
     : engine_(engine), ic_(ic), client_(rinze_client_new(engine.service())) {}
 
 void RinzeState::updateCachedState() {
+    shift_ = FcitxKey_None;
+    if (shown_ && rinze_response_translating(shown_.get())) {
+        constexpr uint64_t interval = 80000;
+        if (!translationTimer_) {
+            translationTimer_ = engine_.eventLoop().addTimeEvent(
+                CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + interval, 0,
+                [this](fcitx::EventSourceTime *, uint64_t) {
+                    if (!shown_ || !rinze_response_translating(shown_.get())) {
+                        return true;
+                    }
+                    const auto caps = ic_.capabilityFlags();
+                    if (caps.test(CapabilityFlag::Password) || caps.test(CapabilityFlag::Sensitive)) {
+                        forgetSensitive();
+                    } else if (!ic_.hasFocus() || engine_.direct(ic_)) {
+                        focusOut();
+                    } else {
+                        apply(rinze_client_key(client_.get(), "translation-poll", nullptr, 0));
+                    }
+                    return true;
+                });
+        }
+        translationTimer_->setNextInterval(interval);
+        translationTimer_->setOneShot();
+    } else if (translationTimer_) {
+        translationTimer_->setEnabled(false);
+    }
     if (!shown_) {
         mode_ = std::nullopt;
         passthrough_ = false;
@@ -708,8 +817,10 @@ bool RinzeState::press(const std::string &key) {
     const bool sensitive =
         caps.test(CapabilityFlag::Password) || caps.test(CapabilityFlag::Sensitive);
     if (sensitive) {
-        missing = "sensitive";
-    } else if (caps.test(CapabilityFlag::SurroundingText)) {
+        forgetSensitive();
+        return false;
+    }
+    if (caps.test(CapabilityFlag::SurroundingText)) {
         const auto &s = ic_.surroundingText();
         missing = "invalid";
         if (s.isValid()) {
@@ -718,7 +829,9 @@ bool RinzeState::press(const std::string &key) {
         }
     }
     auto *response = rinze_client_key(client_.get(), key.c_str(), surrounding, cursor);
-    if (engine_.debug()) {
+    if (key == "ctrl-t" || (shown_ && rinze_response_translation_active(shown_.get()))) {
+        diagnosis_.clear();
+    } else if (engine_.debug()) {
         const char *left = "";
         auto origin = rinze_client_left_context(client_.get(), &left);
         diagnosis_ = surrounding ? std::string("左文脈 (") + leftContextName(origin) + "): " + left
@@ -741,7 +854,24 @@ void RinzeState::discard() {
     }
 }
 
+void RinzeState::forgetSensitive() {
+    shift_ = FcitxKey_None;
+    if (idle() && diagnosis_.empty() && notice_.empty()) {
+        return;
+    }
+    diagnosis_.clear();
+    if (!idle() || !notice_.empty()) {
+        // 応答を待たずに接続ごと捨て、遅れて届く確定も次の入力に渡さない。
+        client_.reset(rinze_client_new(engine_.service()));
+        shown_.reset();
+        notice_.clear();
+        updateCachedState();
+    }
+    render();
+}
+
 void RinzeState::focusOut() {
+    diagnosis_.clear();
     if (shown_ && (!idle() || mode() != RINZE_MODE_ASCII)) {
         apply(rinze_client_discard_to(client_.get(), RINZE_MODE_ASCII), false);
     }

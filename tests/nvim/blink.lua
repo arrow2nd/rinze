@@ -46,6 +46,43 @@ assert(
   'blink.cmp の初期化が終わらない'
 )
 
+-- サーバーは入力を記録せず、テスト内で送信本文を検証してから遅れて応答する。
+local requests = {}
+local server = assert(vim.uv.new_tcp())
+assert(server:bind('127.0.0.1', 0))
+assert(server:listen(4, function()
+  local peer = assert(vim.uv.new_tcp())
+  assert(server:accept(peer))
+  local data = ''
+  peer:read_start(function(_, chunk)
+    if not chunk then
+      peer:close()
+      return
+    end
+    data = data .. chunk
+    local length = tonumber(data:match('Content%-Length: (%d+)') or '')
+    local body = data:match('\r\n\r\n(.*)')
+    if not length or not body or #body < length then
+      return
+    end
+    peer:read_stop()
+    table.insert(requests, vim.json.decode(body).messages[1].content)
+    vim.defer_fn(function()
+      local json = '{"choices":[{"finish_reason":"stop","message":{"content":"Tomorrow"}}]}'
+      peer:write('HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n' .. json, function()
+        peer:close()
+      end)
+    end, 180)
+  end)
+end))
+local work = assert(os.getenv('RINZE_BLINK_TEST_DIR'))
+local config_dir = work .. '/config/rinze'
+if vim.fn.has('mac') == 1 then
+  config_dir = work .. '/Library/Application Support/rinze'
+end
+vim.fn.mkdir(config_dir, 'p')
+vim.fn.writefile({ '[translation]', 'port = ' .. server:getsockname().port }, config_dir .. '/config.toml')
+
 local rinze = require('rinze')
 local cmd = { rinzed, '--model', model, '--dict', dict, '--user-dict', user_dict, '--history', history }
 rinze.setup({ cmd = cmd, socket = socket, blink = true })
@@ -238,6 +275,23 @@ local function rinze_float_open()
   end
   return false
 end
+
+local before_translation = vim.fn.readfile(history)
+local preview = 'Asi' .. wait_menu .. '<C-n><C-p>' .. settle .. snap .. '<C-t>'
+text, snaps = type_into('', preview .. '<C-o><Cmd>lua T.wait(300)<CR>' .. settle .. snap .. '<C-g>' .. snap .. '<C-g>')
+check('仮選択を未確定のまま翻訳する', { snaps[1].buffer, requests[1], text }, { menu[2], menu[2], '' })
+check(
+  '一時ノーマルから戻ると打鍵なしで訳を表示し、取消で読みに戻る',
+  { snaps[2].preedit, snaps[3].preedit },
+  { '▼Tomorrow', '▽あし' }
+)
+text, snaps = type_into('', preview .. '<Cmd>lua T.wait(50)<CR><C-g>' .. settle .. settle .. snap .. '<C-g>')
+check(
+  '取消後に遅れて届いた訳を表示しない',
+  { requests[2], snaps[2].preedit, text },
+  { menu[2], '▽あし', '' }
+)
+check('仮選択の翻訳を学習しない', vim.fn.readfile(history), before_translation)
 
 text, snaps = type_into('', 'Asi' .. wait_menu .. snap .. '<C-y>' .. settle)
 check('前方一致の予測候補が blink のメニューの先頭に入る', snaps[1].menu[1], menu[2])

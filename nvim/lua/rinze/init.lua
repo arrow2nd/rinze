@@ -114,6 +114,8 @@ local function connect(session)
 end
 
 local function disconnect(session)
+  session.pending = nil
+  session.resume_poll = nil
   if session.chan then
     pcall(session.chan.close, session.chan)
     session.chan = nil
@@ -289,6 +291,8 @@ local KEYS = {
   { '<C-g>', 'ctrl-g' },
   { '<C-q>', 'ctrl-q' },
   { '<C-j>', 'ctrl-j' },
+  { '<C-k>', 'ctrl-k' },
+  { '<C-t>', 'ctrl-t' },
 }
 for byte = 33, 126 do
   local c = string.char(byte)
@@ -393,7 +397,10 @@ local function key_opts(surface)
 end
 
 local function key_wanted(session, key)
-  local delegated_to_blink = session.blink and (key.name == 'tab' or key.name == 'shift-tab')
+  if key.name == 'ctrl-k' then
+    return session.predicting
+  end
+  local delegated_to_blink = session.blink and not session.drafting and (key.name == 'tab' or key.name == 'shift-tab')
   return key.name == KAKUTEI or (not session.passthrough and not delegated_to_blink)
 end
 
@@ -442,16 +449,49 @@ local function follow_mode(session, res)
   end
 end
 
+local function poll_translation(session, res, render)
+  session.pending = res.translating and res or nil
+  session.resume_poll = nil
+  if not res.translating then
+    return
+  end
+  local chan = session.chan
+  local function poll()
+    if session.pending ~= res or session.chan ~= chan or not session.enabled then
+      return
+    end
+    if not session.surface.accepts_keys() then
+      -- i_CTRL-O で一時的に抜けた場合だけ、復帰後に同じ応答の確認を続ける。
+      session.resume_poll = poll
+      return
+    end
+    local ok, next_res = pcall(request, session, 'key', 'translation-poll', '')
+    if ok and session.pending == res and session.chan == chan then
+      render(session, next_res)
+    end
+  end
+  vim.defer_fn(poll, 80)
+end
+
 local function show(session, res, left_after_commit)
   session.preedit = res.preedit
   session.surface.show_preedit(session, res.preedit)
-  local predictions = not session.blink and res.predictions or nil
+  local predictions = (not session.blink or res.drafting) and res.predictions or nil
+  if session.predicting ~= present(predictions) or session.drafting ~= res.drafting then
+    session.drafting = res.drafting
+    session.predicting = present(predictions)
+    sync(session)
+  end
   show_float(session, res.minibuffer, res.candidates, predictions, res.annotation)
   session.surface.redraw()
   follow_mode(session, res)
   if session.blink then
+    if res.drafting then
+      res.reading = nil
+    end
     session.blink.update(res, left_after_commit)
   end
+  poll_translation(session, res, show)
 end
 
 local function pass_through(session, key, commit)
@@ -727,10 +767,10 @@ local function commit_or_hold(session, commit)
   end
 end
 
-local function choose(version, word)
+local function choose(version, word, translate)
   local session = sessions.i
   local left = session.surface.left_context()
-  local ok, res = pcall(request, session, 'choose', version, word, left)
+  local ok, res = pcall(request, session, translate and 'translate-choice' or 'choose', version, word, left)
   if not ok then
     vim.notify(tostring(res), vim.log.levels.ERROR)
     return
@@ -765,7 +805,14 @@ local function on_key(session, key)
   -- CursorMovedI は先読みが尽きるまで起きないので、続けて打たれたキーの前でも確かめる
   flush_if_cursor_left_preedit(session)
   local left = session.surface.left_context() .. held
-  local ok, res = pcall(request, session, 'key', key.name, left)
+  local name = key.name
+  if session.predicting then
+    name = ({ ['ctrl-j'] = 'tab', ['ctrl-k'] = 'shift-tab' })[name] or name
+  elseif name == 'ctrl-k' then
+    pass_through(session, key, held)
+    return
+  end
+  local ok, res = pcall(request, session, 'key', name, left)
   if not ok then
     vim.notify(tostring(res), vim.log.levels.ERROR)
     pass_through(session, key, held)
@@ -839,6 +886,10 @@ function insert.attach(session)
   local group = vim.api.nvim_create_augroup('rinze', { clear = true })
   local function sync_insert()
     sync(session)
+    if session.resume_poll and insert.accepts_keys() then
+      vim.schedule(session.resume_poll)
+      session.resume_poll = nil
+    end
   end
   -- ModeChanged は InsertEnter のあとに起きるので、InsertEnter で割り当てを置くプラグインより後に置ける。
   -- 同じ文字で始まる長い割り当てより後に置いた <nowait> だけが、続きを待たずに働く

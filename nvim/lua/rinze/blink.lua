@@ -198,8 +198,9 @@ function M.settle(key_name)
   end
   list.undo_preview()
   require('blink.cmp').hide()
-  hooks.choose(item.data.version, item.data.word)
-  return key_name == 'enter'
+  local translate = key_name == 'ctrl-t'
+  hooks.choose(item.data.version, item.data.word, translate)
+  return translate or key_name == 'enter'
 end
 
 local source = {}

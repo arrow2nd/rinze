@@ -25,7 +25,9 @@ wait_for_socket() {
   return 1
 }
 
-"$rinzed" --socket "$dir/t.sock" --user-dict "$dir/t-user.jisyo" --history "$dir/t-history.tsv" 2>"$dir/t-rinzed.log" &
+mkdir -p "$dir/config/rinze"
+printf '[translation]\nport = 8000\n' > "$dir/config/rinze/config.toml"
+XDG_CONFIG_HOME=$dir/config XDG_STATE_HOME=$dir/state "$rinzed" --socket "$dir/t.sock" --user-dict "$dir/t-user.jisyo" --history "$dir/t-history.tsv" 2>"$dir/t-rinzed.log" &
 typing_rinzed=$!
 wait_for_socket "$dir/t.sock"
 
@@ -38,6 +40,21 @@ echo preset > "$dir/t-direct-programs"
 RINZE_SOCKET=$dir/t.sock RINZE_RINZED=$dir/not-launched RINZE_FCITX_DEBUG=1 \
   RINZE_TEST_HISTORY=$dir/t-history.tsv RINZE_TEST_RINZED_PID=$typing_rinzed RINZE_DIRECT_PROGRAMS=$dir/t-direct-programs \
   "$testrinze" typing
+
+echo "--- 単語翻訳中の診断と機密入力への切替"
+translation() {
+  RINZE_SOCKET=$dir/t.sock RINZE_RINZED=$dir/not-launched RINZE_FCITX_DEBUG=1 \
+    RINZE_TEST_CONFIG=$dir/config/rinze/config.toml "$testrinze" translation >>"$dir/translation.log" 2>&1 || {
+    cat "$dir/translation.log"
+    exit 1
+  }
+}
+translation
+RINZE_TEST_CANCEL=1 translation
+if grep -q 'PRIVATE-SURROUNDING' "$dir/translation.log"; then
+  echo "翻訳中の周辺文が診断に含まれる" >&2
+  exit 1
+fi
 
 echo "--- 自動起動"
 mkdir -p "$dir/a-state" "$dir/a-data"
