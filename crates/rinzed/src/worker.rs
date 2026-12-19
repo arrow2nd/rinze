@@ -69,7 +69,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
+    /// 期限切れを起こしたいときの期限。
     const TIMEOUT: Duration = Duration::from_millis(100);
+    /// 期限切れにしたくないときの期限。
+    const LONG: Duration = Duration::from_secs(30);
 
     #[test]
     fn 期限までに終えた計算の結果を返す() {
@@ -79,52 +82,66 @@ mod tests {
 
     #[test]
     fn 期限を過ぎた計算が終わるまでは待たずに断り_終われば引き受け直す() {
-        let worker = Worker::spawn(0);
-        let started = Instant::now();
+        // 実行時間ではなくチャネルで計算の進行を握り、負荷に左右されないようにする。
+        let worker = Arc::new(Worker::spawn(0));
+        let (release, gate) = mpsc::channel::<()>();
+        let (started_tx, started) = mpsc::channel::<()>();
+        let slow = Arc::clone(&worker);
+        let first = std::thread::spawn(move || {
+            slow.call(TIMEOUT, move |n| {
+                let _ = started_tx.send(());
+                let _ = gate.recv();
+                *n += 1;
+            })
+        });
+        started.recv().expect("計算が始まる前に期限を過ぎた");
         assert!(
-            worker
-                .call(TIMEOUT, |n| {
-                    std::thread::sleep(TIMEOUT * 3);
-                    *n += 1;
-                })
-                .is_err()
-        );
-        assert!(started.elapsed() < TIMEOUT * 2, "期限で待つのをやめる");
-
-        std::thread::sleep(TIMEOUT / 2);
-        let refused = Instant::now();
-        assert!(worker.call(TIMEOUT, |n| *n).is_err());
-        assert!(
-            refused.elapsed() < TIMEOUT / 2,
-            "遅れた計算の走っている間は期限まで待たずに断る"
+            first.join().unwrap().is_err(),
+            "計算が終わらなくても期限で待つのをやめる"
         );
 
-        std::thread::sleep(TIMEOUT * 2);
+        let refused = worker.call(TIMEOUT, |n| *n);
         assert_eq!(
-            worker.call(TIMEOUT, |n| *n),
-            Ok(1),
-            "遅れた計算が終われば次の依頼を計算する"
+            refused,
+            Err("期限を過ぎた前の計算がまだ終わらない".to_string()),
+            "遅れた計算の走っている間は待たずに断る"
         );
+
+        release.send(()).unwrap();
+        let limit = Instant::now() + Duration::from_secs(10);
+        let result = loop {
+            match worker.call(Duration::from_secs(10), |n| *n) {
+                Ok(n) => break n,
+                Err(_) if Instant::now() < limit => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("遅れた計算が終わっても引き受けない: {e}"),
+            }
+        };
+        assert_eq!(result, 1, "遅れた計算が終われば次の依頼を計算する");
     }
 
     #[test]
     fn 待ち行列で期限を過ぎた依頼は計算しない() {
         let worker = Arc::new(Worker::spawn(Vec::new()));
         let slow = Arc::clone(&worker);
+        let (release, gate) = mpsc::channel::<()>();
+        let (started_tx, started) = mpsc::channel::<()>();
         let first = std::thread::spawn(move || {
-            slow.call(TIMEOUT * 3, |log: &mut Vec<&str>| {
-                std::thread::sleep(TIMEOUT * 2);
+            slow.call(LONG, move |log: &mut Vec<&str>| {
+                let _ = started_tx.send(());
+                let _ = gate.recv();
                 log.push("遅い");
             })
         });
-        std::thread::sleep(TIMEOUT / 4);
+        started.recv().expect("最初の計算が始まらない");
+        // 待ち行列に入り、計算が空かないまま期限を過ぎる。
         assert!(
             worker
                 .call(TIMEOUT, |log: &mut Vec<&str>| log.push("待った"))
                 .is_err()
         );
+        release.send(()).unwrap();
         assert!(first.join().unwrap().is_ok());
-        assert_eq!(worker.call(TIMEOUT, |log| log.clone()), Ok(vec!["遅い"]));
+        assert_eq!(worker.call(LONG, |log| log.clone()), Ok(vec!["遅い"]));
     }
 
     #[test]
